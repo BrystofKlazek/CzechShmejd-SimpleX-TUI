@@ -21,7 +21,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
@@ -811,7 +811,7 @@ fn draw(f: &mut Frame, a: &App) {
                 .map(|x| x.content.as_ref())
                 .collect::<String>();
             s.split('\n')
-                .map(|s| (UnicodeWidthStr::width(s).max(1) + w - 1) / w)
+                .map(|s| UnicodeWidthStr::width(s).max(1).div_ceil(w))
                 .sum::<usize>()
         })
         .sum();
@@ -950,7 +950,7 @@ fn main() -> Result<()> {
                 Event::Key(k) => app.key(k),
                 Event::Paste(s) => {
                     if app.picker.is_none() {
-                        let safe = s.replace('\r', " ").replace('\n', " ");
+                        let safe = s.replace(['\r', '\n'], " ");
                         app.input.push_str(
                             &one_line(&safe)
                                 .chars()

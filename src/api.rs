@@ -30,7 +30,7 @@ impl Backend {
         self.next += 1;
         let id = self.next.to_string();
         self.socket.send(Message::Text(
-            json!({"corrId":id,"cmd":command}).to_string().into(),
+            json!({"corrId":id,"cmd":command}).to_string(),
         ))?;
         Ok(id)
     }
