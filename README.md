@@ -1,131 +1,220 @@
-# ČechŠmejd TUI — 0.1.0 experimental
+# ČechŠmejd TUI
 
-A small Linux Rust terminal frontend for the official SimpleX Chat CLI. It does not implement SimpleX cryptography or talk directly to SMP/XFTP. It communicates with the local SimpleX core via the documented WebSocket API. No VPS changes, no passwords embedded in source, no external relay settings changed by this frontend.
+A keyboard-driven terminal client for [SimpleX Chat](https://simplex.chat), written in Rust.
 
-**Status:** source prototype, not a production client. The authoring environment lacked `cargo`, `rustc`, the SimpleX binary and access to crates.io. The Rust code has not been compiled, and the real SimpleX integration has not been exercised. The Bash launcher passed a shell syntax check and a smoke test with a mock backend; it created the expected directories with mode 700 and passed the expected arguments. The included Rust unit tests are intended to be run locally. API commands were checked against the official stable API docs on 2026-12-01; installed CLI versions may differ.
+It is only a frontend. The official `simplex-chat` backend does everything security-relevant:
+encryption, keys, the SMP/XFTP protocols, connections, contacts, groups, the database and
+file transfer. This program talks to that backend over its local WebSocket API. It never
+implements cryptography and never touches the SimpleX database files directly.
 
-## Build and try the offline demo
+```text
+cechsmejd-tui  ──(WebSocket, 127.0.0.1 only)──  simplex-chat -p 5225  ──(SMP/XFTP)──  your servers
+```
 
-On your Linux PC (not the VPS), install Rust if needed (`rustup` or your distro's Rust package), make sure Kitty and `kitten` are installed, then:
+**Status: 0.2, early but usable.** Tested against SimpleX Chat **v7.1.5** on Linux
+(Arch/CachyOS, Kitty). The "What is tested" section below lists what has been checked live.
+
+## Requirements
+
+- Linux, Rust (`cargo`), and the official `simplex-chat` CLI in `PATH`
+- Kitty, for image previews (everything else works in any terminal)
+- Optional: `wl-copy` (copying invitation links), Docker (local test network)
+
+## Setup
 
 ```sh
 cargo build --release
-cargo test
-./target/release/cechsmejd-tui --demo
+./target/release/cechsmejd-tui --demo      # offline demo, no backend needed
 ```
 
-In demo mode no network is opened and no chat database is read. Type a message and press Enter. Press Ctrl+F to browse files (demo does not upload); F2 for activity; try `/demo-image /absolute/path/to/photo.jpg` to open a separate Kitty preview. The bundled `demo.png` can be used via `/demo-image demo.png` when launching from the project directory (or use an absolute path). Ctrl+Q exits. The viewer may need Kitty installed in PATH; on non-Kitty terminals you can still use the text interface.
+### 1. Create a separate profile
 
-## Test with your own servers (isolated profile recommended)
+```sh
+./backend.sh init
+```
 
-1. In a regular terminal in the project directory, initialize a separate **test** SimpleX profile:
-
-   ```sh
-   ./backend.sh init
-   ```
-
-   Create a display name as prompted. Enter your own server settings *inside SimpleX*, using real addresses and passwords in place of the placeholders:
-
-   ```text
-   /smp smp://FINGERPRINT=:PASSWORD@smp.cechsmejd.cz:5223
-   /xftp xftp://FINGERPRINT=:PASSWORD@xftp.cechsmejd.cz:8443
-   ```
-
-   The `=` is part of the actual fingerprint; do not append it if your fingerprint already ends in it. Test and save both servers before creating a contact. Use `/connect` and exchange an invitation with a friend's test profile, or make the contact from this TUI later. Verify `/smp`, `/xftp`, and `/info @contact` in the official CLI privately. Existing contacts on other profiles do not move automatically. Quit with `/quit`.
-
-2. Start the official backend in one terminal:
-
-   ```sh
-   ./backend.sh run
-   ```
-
-   This uses the isolated database prefix `~/.local/share/cechsmejd-tui/profile/simplex` and the local API port 5225. It is not your VPS port 5223. The upstream API is unauthenticated and should bind to loopback only. Verify in another terminal with `ss -ltnp | grep 5225`; if you see `0.0.0.0` or `[::]`, stop immediately. Do not expose it on a network or forward the port. Any local process able to connect may read/send as your profile. Use on a trusted single-user machine only; keep backend running only while using this TUI. Do not use a privileged account.
-
-3. In another Kitty terminal, run the frontend:
-
-   ```sh
-   ./target/release/cechsmejd-tui --auto-images
-   ```
-
-   Without `--auto-images` the default is manual receive/preview. F7 toggles automatic receipt of new images (max 20 MB) and automatic preview on completion. You can close the preview window and it will reopen when a new eligible image arrives. The frontend keeps only one preview window. F4 previews the most recent completed local image in the current conversation. Ctrl+Q exits the frontend; stop the backend afterward with Ctrl+C in its terminal.
-
-## Features and keys
-
-| Key or command | Action |
-|---|---|
-| Up / Down | Switch between contacts and groups |
-| Type text, Enter | Send to selected conversation |
-| PageUp / PageDown | Scroll through recent history (latest 100 items) |
-| Ctrl+F | File browser, starting at HOME |
-| Picker Up/Down / Enter | Navigate / open directory or send selected file |
-| Picker Backspace / Esc | Parent directory / cancel |
-| `/file ~/Pictures/photo.jpg` | Upload original file (paths with spaces supported, no shell quotes needed) |
-| Tab | Complete path after `/file ` (common prefix if ambiguous) |
-| `/receive 3` | Accept file ID 3; downloads as plaintext locally |
-| `/cancel 3` | Cancel a transfer |
-| F2 | Activity / invitations panel |
-| F4 | Preview most recent completed image in current chat |
-| F5 | Refresh conversations and current history |
-| F6 | Copy last generated invitation using `wl-copy` (Wayland) |
-| F7 | Toggle auto-images |
-| `/connect` or `/connect LINK` | Generate/accept contact invitation |
-| `/group NAME`, `/add GROUP CONTACT`, `/join GROUP` | Pass common group commands to official backend |
-| `/help` | Quick command reference |
-| Ctrl+U / Esc | Clear input |
-| Ctrl+Q | Exit |
-
-Attachments are sent as original files via SimpleX, not compressed thumbnails. The preview is a separate Kitty window rendering the downloaded bytes via `kitten icat`; it is not inline in the message stream. For received files, only completed, unencrypted-at-rest paths under the managed `files/` directory can be previewed. No arbitrary remote filenames are executed as shell commands. The viewer reacts to structured file-completion events instead of polling for file size stability. Existing files from the official client stored elsewhere are not previewed. The frontend won't automatically approve unknown external file relays. Auto-download only handles live incoming image invitations, so files arriving before the frontend connects may require `/receive ID`. Extension checking is not a guarantee of valid image data; image decoders can have bugs, so use auto-preview only with trusted contacts. You can disable it at any time.
-
-### Why file transfers should avoid the previous error
-
-Both the backend temporary directory and the destination directory are siblings:
+This opens the official CLI on a **separate** database in `~/.local/share/cechsmejd-tui/`,
+so your normal `~/.simplex` profile is left alone. Choose a display name, then add your
+servers. The fingerprint and password come from your server setup; they are stored only in
+the SimpleX database, never in this project:
 
 ```text
-~/.local/share/cechsmejd-tui/
-  profile/     # separate test database
-  files/       # completed attachments (plaintext local files)
-  tmp/         # intermediate transfers
+/smp test smp://FINGERPRINT:PASSWORD@smp.example.org:5223
+/smp smp://FINGERPRINT:PASSWORD@smp.example.org:5223
+/xftp test xftp://FINGERPRINT:PASSWORD@xftp.example.org:443
+/xftp xftp://FINGERPRINT:PASSWORD@xftp.example.org:443
+/quit
 ```
 
-`backend.sh` sets `--temp-folder` and `--files-folder`, restricts directory permissions, and checks their device numbers. No copying from `/tmp` to `/home` is required. Separate Btrfs subvolume/mount boundaries can still cause rename errors; ordinary sibling directories should avoid that. The frontend does not implement its own XFTP protocol or repair failures in the backend itself. Files are not automatically deleted, and the size cap is per image, not total disk usage. Be aware of disk usage and local file privacy.
-
-## Existing profile (after testing)
-
-When the test profile works, quit the TUI and stop the backend, then quit the official CLI. Back up your normal `~/.simplex/` directory with the backend stopped, preferably to encrypted storage. Then run:
+### 2. Run the backend and the TUI
 
 ```sh
-./backend.sh run existing
+./backend.sh run                 # terminal 1: keep it open, Ctrl+C stops it
+./target/release/cechsmejd-tui   # terminal 2
 ```
 
-and start the TUI as before. This uses the official binary's default database, not the test database. If you have a custom database prefix, adapt the script. Don't run two SimpleX processes against the same database or copy an active identity onto multiple devices. The TUI doesn't edit SQLite files directly. Normal chat operations still update the existing database; older attachment paths may not be usable from the new managed folder. Test with a separate profile first.
+### 3. Disable the preset public servers
 
-## Design and limitations
+New SimpleX profiles have the preset SimpleX Chat servers enabled. While they are
+enabled, the TUI shows a red warning bar. Type `/presets off` once to use only your own
+servers. `/servers` re-checks the configuration at any time.
 
-- `src/api.rs`: local WebSocket transport, correlation IDs, JSON command builders; legacy chat-list fallback.
-- `src/model.rs`: typed subset of documented chat/attachment fields, control-character filtering, path handling and completion.
-- `src/main.rs`: Ratatui interface, requests, history refresh, input, file browser and download handling.
-- `src/preview.rs`: private IPC directory and one independent Kitty preview process.
-- `backend.sh`: safe local paths and official backend startup.
+### 4. Connect with friends
 
-No background automatic reconnect, pagination beyond last 100 messages, rich image thumbnails in sent messages, full message editing/deletion/replies/reactions, multi-profile switching, notifications, calls, polished invitation management, or encrypted local file preview in this version. Basic direct and ordinary group chats only; pending requests/scoped groups are not listed. Group admin commands and automatic file handling need real-device testing. The UI does not mark messages read. Backend errors are intentionally summarized to avoid showing private keys and server passwords. If a command fails, use the official CLI to diagnose. The interface treats pasted input as text until Enter is pressed; if pasted text starts with a supported slash command it is interpreted as a command on Enter.
+`/connect` creates a one-time invitation link (F6 copies it). Your friend types
+`/connect LINK` in their client.
 
-The TUI connects only to `127.0.0.1`. You can override the port and attachment folder together:
+## Using it
+
+| Key / command | Action |
+|---|---|
+| Up/Down, Ctrl+P/N | switch chat |
+| Enter | send message |
+| PgUp / PgDn | scroll history |
+| Left/Right, Home/End, Ctrl+W, Ctrl+U | edit input |
+| Ctrl+F | file picker: Enter sends or opens dir, Backspace goes up, `.` dotfiles, `~` home |
+| `/file PATH` + Tab | send a file; `~`, relative paths, spaces and Unicode work; Tab completes and lists candidates |
+| `/receive ID` | download a file (IDs are shown as `[file 3]`) |
+| `/cancel ID` | cancel a transfer |
+| `/open ID` | preview an image, or show and copy the path of another file (never executes it) |
+| F7 or `/auto on\|off` | automatic download + preview of images up to 20 MB (`--auto-limit MB`) |
+| F4 | preview the latest downloaded image in this chat |
+| `/connect`, `/connect LINK`, `/accept @NAME` | invitations and contact requests |
+| `/group NAME`, `/add #G @C`, `/join #G`, `/members #G`, `/leave #G` | groups (official CLI syntax) |
+| `/presets off`, `/servers` | server safety, see above |
+| F2 | activity log (errors, links, transfers) |
+| F1 or `/help` | help |
+| Ctrl+Q | quit |
+
+Messages show local time and a delivery mark: `…` queued, `✓` sent to server, `✓✓`
+received, `✗` failed. Contacts that are not connected yet (for example the preset
+"Ask SimpleX Team" contact) are greyed out, and the TUI refuses to send to them. Sending
+would start a connection through whatever servers that contact's link names.
+
+Options: `--port PORT` and `--files DIR` must match the backend. `backend.sh` prints the
+exact command if you change `SX_TUI_HOME` or `SX_TUI_PORT`.
+
+## Files
+
+**Why downloads failed in the official CLI.** The backend decrypts downloads in its temp
+folder (default `/tmp`) and then *renames* them into the files folder. On most modern
+systems `/tmp` is tmpfs and `/home` is another filesystem or Btrfs subvolume, so rename
+fails with `Invalid cross-device link`. This was reproduced on the development machine;
+it is a limitation of the official backend. `backend.sh` avoids it: temp and files
+folders live side by side in `~/.local/share/cechsmejd-tui/`, and before starting it
+performs a real rename test (`mv --no-copy`, falling back to a hard-link test). If the
+test fails, it refuses to start and explains why. If the error ever appears anyway, the
+TUI recognises it and shows a hint.
+
+- Downloads are stored **unencrypted** in `~/.local/share/cechsmejd-tui/files` (mode 0700,
+  files 0600). The backend picks collision-free names (`photo_1.png`); nothing is overwritten.
+- Automatic downloads only happen for images, below the size limit, when auto mode is on,
+  and in response to real backend events. Completion is detected by the backend's
+  `rcvFileComplete` event, never by watching file sizes.
+- Previews open in one separate, reusable Kitty window (`kitten icat`). Image decoding of
+  files from other people is an attack surface, so auto preview is off by default. Turn it
+  on only for contacts you trust.
+- Nothing received is ever executed or opened in another program.
+- Image previews only read files inside the managed files folder (path traversal check).
+
+## Security notes
+
+- The WebSocket API has **no authentication**. Any local process that can connect can read
+  and send as your profile. The backend binds to 127.0.0.1 only (verified), and the TUI
+  refuses to connect if the port is listening on any other address. Never forward the port.
+- All WebSocket clients of one backend share one event stream. Run only one client
+  (one TUI) per backend, or messages will appear to go missing.
+- `backend.sh` refuses to start a second backend on a database that is already open,
+  refuses root, and uses `umask 077`.
+- Backend errors are reduced to type and message text, and server passwords are stripped
+  before anything is displayed. Raw backend JSON is never shown or logged, because it
+  can contain keys, passwords and file descriptions.
+- Message text and file names are stripped of terminal control characters.
+- **Known backend issue:** when a download fails in the rename step, the decrypted file is
+  left in the backend's temp folder. With `backend.sh` that folder is private (0700). The
+  official CLI's default `/tmp` leaves such files readable by other local users
+  (`/tmp/*_rcv.xftp/xftp.decrypted`).
+
+### Using your existing profile
+
+`./backend.sh run existing` uses `~/.simplex` instead of the separate profile. Quit every
+other client using it first (the script checks) and back it up first. This mode has not
+been tested.
+
+## How the code is organised
+
+| File | Role |
+|---|---|
+| `src/api.rs` | WebSocket transport, loopback check, documented command strings. The only code that talks to the backend. |
+| `src/model.rs` | Typed views of backend JSON (chats, items, files), text sanitising, error summaries, paths |
+| `src/app.rs` | State and logic: backend events, commands, file handling, reconnect |
+| `src/ui.rs` | Drawing (ratatui), no state changes |
+| `src/input.rs` | Line editor and file picker |
+| `src/preview.rs` | The Kitty preview window |
+| `src/demo.rs` | Offline demo data, built from the same JSON shapes as the real backend sends |
+| `backend.sh` | Safe startup of the official backend |
+| `dev/lab.sh` | Local test network for development |
+
+Flow: `main` loops every 50 ms: `app.tick()` reads backend messages, then `ui::draw`, then
+key handling. Every backend message that carries chat items (new messages, delivery
+statuses, file progress) updates the in-memory history. Commands are matched to responses
+by correlation id.
+
+## Development
 
 ```sh
-SX_TUI_PORT=5230 ./backend.sh run
-./target/release/cechsmejd-tui --port 5230 --auto-images
+cargo test && cargo clippy --all-targets
+dev/lab.sh up && dev/lab.sh connect     # local SMP+XFTP in Docker, profiles alice/bob
+cargo run -- --port 5301 --files ~/.cache/cechsmejd-lab/alice/files
+cargo run -- --port 5302 --files ~/.cache/cechsmejd-lab/bob/files   # second terminal
+dev/lab.sh clean
 ```
 
-If overriding `SX_TUI_HOME`, set `--files` to the corresponding absolute `files/` path. These assignments work in Bash; recent Fish versions support inline environment assignments too.
+The lab never contacts real or public servers. Its profiles are started with `-s`, so
+preset servers are not used even in that session.
 
-## Upstream references
+## What is tested
 
-Original project code written for this prototype; not copied from iamb or other TUIs. Uses third-party crates via Cargo. SimpleX is a separate official process under its own license.
+Live, against SimpleX Chat v7.1.5 with two profiles on local password-protected SMP/XFTP
+servers (official Docker images):
 
-- https://github.com/simplex-chat/simplex-chat/blob/stable/bots/README.md — local WebSocket protocol and security
-- https://github.com/simplex-chat/simplex-chat/blob/stable/bots/api/COMMANDS.md — API command syntax
-- https://github.com/simplex-chat/simplex-chat/blob/stable/bots/api/EVENTS.md — file and message events
-- https://github.com/simplex-chat/simplex-chat/blob/stable/bots/api/TYPES.md — JSON fields
-- https://github.com/simplex-chat/simplex-chat/blob/stable/src/Simplex/Chat/Options.hs — launch flags
-- https://ratatui.rs/ — TUI library
-- https://sw.kovidgoyal.net/kitty/kittens/icat/ — image display
+- **Connecting:** creating and accepting invitations; the backend binding to 127.0.0.1 only;
+  the TUI refusing exposed ports (unit test); reconnecting after a backend restart.
+- **Messaging:** chat list with contacts, groups and unread counts; history with local
+  time; Czech text; sending text and seeing delivery reach `✓✓`; groups (create, invite,
+  join and messages, using the same official commands the TUI passes through, sent directly
+  to the API) appearing in the sidebar with unread counts. Group chatting inside the TUI has
+  not been exercised beyond the demo.
+- **Files:** uploading by relative path with Tab completion through names containing spaces
+  and Czech characters; upload progress and completion; manual and automatic downloads; the
+  cross-device failure (reproduced) and its fix via `backend.sh`.
+- **Server safety:** the preset-server warning and `/presets off`.
+- **backend.sh:** init, run, rename probe, database-in-use, port-in-use and missing-profile
+  checks.
+- **Demo:** the demo, narrow terminals (sidebar hides below 50 columns) and resizing.
+
+The Kitty preview viewer was started inside Kitty, where it emitted the image and re-rendered
+when the window was resized. Nobody has yet confirmed visually that previews look right.
+
+## Not done yet / known limitations
+
+- Inline images in the TUI (planned: `ratatui-image`, which needs ratatui 0.30).
+- Sent images arrive as file attachments, not as inline images, in official apps. Sending
+  them as images needs a thumbnail.
+- No replies, editing, deletion, reactions, search, notifications or TOML config yet.
+- Only the last 200 messages per chat are loaded.
+- A download that failed in the backend can stay in "downloading" or "queued" state
+  forever (the backend does not report it on the item). Use `/cancel ID`.
+- Events that happen while the TUI is not connected are not replayed. The TUI reloads chats
+  and history on connect, but files offered during that time must be fetched with `/receive`.
+- Linux only (uses `/proc` for safety checks).
+
+## References
+
+- SimpleX bot/API docs: [README](https://github.com/simplex-chat/simplex-chat/blob/stable/bots/README.md),
+  [COMMANDS](https://github.com/simplex-chat/simplex-chat/blob/stable/bots/api/COMMANDS.md),
+  [EVENTS](https://github.com/simplex-chat/simplex-chat/blob/stable/bots/api/EVENTS.md),
+  [TYPES](https://github.com/simplex-chat/simplex-chat/blob/stable/bots/api/TYPES.md)
+- [ratatui](https://ratatui.rs/), [kitten icat](https://sw.kovidgoyal.net/kitty/kittens/icat/)
+
+Original code; not derived from other SimpleX TUIs. No license has been chosen yet.

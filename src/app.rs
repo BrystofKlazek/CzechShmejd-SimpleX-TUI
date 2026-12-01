@@ -45,6 +45,8 @@ enum Request {
     Receive(i64),
     Cancel(i64),
     Read,
+    Operators,
+    OperatorsOff,
 }
 
 pub struct App {
@@ -310,6 +312,28 @@ impl App {
                 }
             }
             "userServers" if request == Some(Request::Servers) => self.check_servers(resp),
+            "serverOperatorConditions" if request == Some(Request::Operators) => {
+                // Turn off every enabled preset operator (official CLI command /operators ID:off).
+                let enabled: Vec<String> = resp["conditions"]["serverOperators"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| o["enabled"].as_bool() == Some(true))
+                    .filter_map(|o| o["operatorId"].as_i64())
+                    .map(|id| format!("{id}:off"))
+                    .collect();
+                if enabled.is_empty() {
+                    self.note("No preset operators are enabled");
+                    self.check_servers_again();
+                } else {
+                    let cmd = format!("/operators {}", enabled.join(","));
+                    self.request(&cmd, Request::OperatorsOff);
+                }
+            }
+            "serverOperatorConditions" if request == Some(Request::OperatorsOff) => {
+                self.note("Preset servers disabled");
+                self.check_servers_again();
+            }
             "apiChats" => {
                 let prev = self.active().map(|c| c.id.clone());
                 if let Some(list) = resp["chats"].as_array() {
@@ -539,7 +563,7 @@ impl App {
         }
         self.server_warning = if !public.is_empty() {
             Some(format!(
-                "Preset servers of {} are ENABLED for this profile. See README (\"/operators\").",
+                "Preset servers of {} are ENABLED for this profile. Type /presets off to use only your own.",
                 public.join(", ")
             ))
         } else if smp == 0 {
@@ -782,6 +806,12 @@ impl App {
                 Some(id) => self.open(id),
                 None => self.note("Usage: /open FILE_ID"),
             },
+            "/presets" if arg == "off" => {
+                if self.request("/_operators", Request::Operators) {
+                    self.note("Disabling preset servers…");
+                }
+            }
+            "/servers" => self.check_servers_again(),
             "/auto" => {
                 self.auto_images = match arg {
                     "on" => true,
@@ -824,6 +854,12 @@ impl App {
                     self.input.set(input); // keep the text so it is not lost
                 }
             }
+        }
+    }
+
+    fn check_servers_again(&mut self) {
+        if let Some(uid) = self.user.as_ref().map(|u| u.0) {
+            self.request(&api::get_servers(uid), Request::Servers);
         }
     }
 
@@ -1031,6 +1067,7 @@ const HELP: &[&str] = &[
     "/connect  new invitation link (F6 copies)   /connect LINK  accept an invitation",
     "/accept @NAME  accept contact request   /group NAME  /add #GROUP @CONTACT  /join #GROUP",
     "/members #GROUP  /leave #GROUP  /address    //text  send text that starts with /",
+    "/servers  check server configuration   /presets off  disable preset (public) SimpleX servers",
     "F2  activity log   F5  refresh   Ctrl+Q  quit",
 ];
 
