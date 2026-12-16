@@ -428,7 +428,7 @@ pub fn validate_upload(path: &Path) -> Result<String, String> {
 
 /// Tab completion. Returns the completed input (common prefix if ambiguous)
 /// and the matching names so the UI can show the candidates.
-pub fn complete_path(input: &str, home: &Path, cwd: &Path) -> (String, Vec<String>) {
+pub fn tab_complete(input: &str, home: &Path, cwd: &Path) -> (String, Vec<String>) {
     let path = expand_path(input, home, cwd);
     let (parent, prefix) = if input.is_empty() || input.ends_with('/') {
         (path.clone(), String::new())
@@ -607,13 +607,13 @@ mod tests {
         fs::write(d.path().join("žluťoučká.txt"), b"x").unwrap();
         fs::create_dir(d.path().join("sub dir")).unwrap();
         let cwd = Path::new("/");
-        assert_eq!(complete_path("~/my", d.path(), cwd).0, "~/my picture.jpg");
-        assert_eq!(complete_path("~/sub", d.path(), cwd).0, "~/sub dir/");
-        let (p, names) = complete_path("~/ž", d.path(), cwd);
+        assert_eq!(tab_complete("~/my", d.path(), cwd).0, "~/my picture.jpg");
+        assert_eq!(tab_complete("~/sub", d.path(), cwd).0, "~/sub dir/");
+        let (p, names) = tab_complete("~/ž", d.path(), cwd);
         assert_eq!(p, "~/žluťoučk"); // common prefix of two Czech names, cut on a char boundary
         assert_eq!(names.len(), 2);
         assert_eq!(
-            complete_path("my", Path::new("/nonexistent"), d.path()).0,
+            tab_complete("my", Path::new("/nonexistent"), d.path()).0,
             "my picture.jpg"
         );
     }

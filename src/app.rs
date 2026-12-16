@@ -53,7 +53,7 @@ pub struct App {
     pub opts: Options,
     backend: Option<Backend>,
     last_connect: Instant,
-    pub connect_error: Option<String>,
+    connect_error: Option<String>,
     pub user: Option<(i64, String)>,
     pub chats: Vec<Chat>,
     pub selected: usize,
@@ -73,7 +73,6 @@ pub struct App {
     pub auto_images: bool,
     accepted: HashSet<i64>,
     previewed: HashSet<i64>,
-    read_sent: HashSet<(String, i64)>,
     preview: Preview,
     pub picker: Option<Picker>,
     pub last_invite: Option<String>,
@@ -104,7 +103,6 @@ impl App {
             server_warning: None,
             accepted: HashSet::new(),
             previewed: HashSet::new(),
-            read_sent: HashSet::new(),
             preview: Preview::new()?,
             picker: None,
             last_invite: None,
@@ -305,7 +303,7 @@ impl App {
                     Some(uid) => {
                         self.user = Some((uid, name.clone()));
                         self.note(&format!("Profile: {name}"));
-                        self.request(&api::get_servers(uid), Request::Servers);
+                        self.check_servers_again();
                         self.refresh_list();
                     }
                     None => self.note("No active profile. Run ./backend.sh init first."),
@@ -454,18 +452,7 @@ impl App {
                 };
                 self.error(&what, &d);
             }
-            "invitation" => {
-                let link = &resp["connLinkInvitation"];
-                let link = link["connShortLink"]
-                    .as_str()
-                    .or(link["connFullLink"].as_str())
-                    .map(one_line);
-                if let Some(link) = link {
-                    self.note(&format!("One-time invitation (F6 copies it): {link}"));
-                    self.last_invite = Some(link);
-                    self.show_log = true;
-                }
-            }
+            // "invitation" (the answer to /connect) has no branch: the `_` arm finds its link.
             "sentConfirmation" | "sentInvitation" => {
                 self.note("Connection request sent; waiting for the other side to come online")
             }
@@ -529,7 +516,7 @@ impl App {
                     // Never dump backend JSON: it can contain keys and server passwords.
                     match find_link(resp) {
                         Some(link) => {
-                            self.note(&format!("Link: {link}"));
+                            self.note(&format!("Link (F6 copies it): {link}"));
                             self.last_invite = Some(link);
                             self.show_log = true;
                         }
@@ -647,6 +634,8 @@ impl App {
         }
     }
 
+    /// Report unread messages of the open chat as read, and mark them read in our copy
+    /// right away so they are not reported again before the history is reloaded.
     fn mark_read(&mut self) {
         let Some(chat) = self.active().map(|c| c.id.clone()) else {
             return;
@@ -656,19 +645,18 @@ impl App {
         }
         let ids: Vec<i64> = self
             .history
-            .get(&chat)
+            .get_mut(&chat)
             .into_iter()
             .flatten()
-            .filter(|i| i.unread && !self.read_sent.contains(&(chat.clone(), i.id)))
-            .map(|i| i.id)
+            .filter(|i| i.unread)
+            .map(|i| {
+                i.unread = false;
+                i.id
+            })
             .collect();
-        if ids.is_empty() {
-            return;
+        if !ids.is_empty() {
+            self.request(&api::read_items(&chat, &ids), Request::Read);
         }
-        for id in &ids {
-            self.read_sent.insert((chat.clone(), *id));
-        }
-        self.request(&api::read_items(&chat, &ids), Request::Read);
     }
 
     // ----- User actions -----
@@ -827,12 +815,7 @@ impl App {
                 }
             }
             "/quit" | "/q" => self.quit = true,
-            "/help" | "/h" | "/?" => {
-                for line in HELP {
-                    self.log.push((*line).to_owned());
-                }
-                self.show_log = true;
-            }
+            "/help" | "/h" | "/?" => self.show_help(),
             // Selected official CLI commands are passed through unchanged; the backend parses
             // them (contact/group management stays in the official implementation).
             "/connect" | "/c" | "/group" | "/g" | "/add" | "/a" | "/join" | "/j" | "/leave"
@@ -861,6 +844,11 @@ impl App {
         if let Some(uid) = self.user.as_ref().map(|u| u.0) {
             self.request(&api::get_servers(uid), Request::Servers);
         }
+    }
+
+    fn show_help(&mut self) {
+        self.log.extend(HELP.iter().map(|line| (*line).to_owned()));
+        self.show_log = true;
     }
 
     fn note_auto(&mut self) {
@@ -917,7 +905,7 @@ impl App {
         if !matches!(cmd, "/file" | "/f") {
             return;
         }
-        let (completed, names) = model::complete_path(arg, &self.opts.home, &self.opts.cwd);
+        let (completed, names) = model::tab_complete(arg, &self.opts.home, &self.opts.cwd);
         self.input.set(format!("{cmd} {completed}"));
         self.status = match names.len() {
             0 => "No matching files (Ctrl+F opens the file picker)".into(),
@@ -964,12 +952,7 @@ impl App {
             KeyCode::Char('e') if ctrl => self.input.end(),
             KeyCode::Char('n') if ctrl => self.choose(1),
             KeyCode::Char('p') if ctrl => self.choose(-1),
-            KeyCode::F(1) => {
-                for line in HELP {
-                    self.log.push((*line).to_owned());
-                }
-                self.show_log = true;
-            }
+            KeyCode::F(1) => self.show_help(),
             KeyCode::F(2) => {
                 self.show_log = !self.show_log;
                 self.scroll = 0;
@@ -993,8 +976,6 @@ impl App {
                 self.auto_images = !self.auto_images;
                 self.note_auto();
             }
-            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.choose(-1),
-            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.choose(1),
             KeyCode::Up => self.choose(-1),
             KeyCode::Down => self.choose(1),
             KeyCode::PageUp => {
@@ -1035,7 +1016,7 @@ impl App {
             KeyCode::PageUp => p.move_by(-15),
             KeyCode::PageDown => p.move_by(15),
             KeyCode::Home => p.selected = 0,
-            KeyCode::End => p.move_by(isize::MAX / 2),
+            KeyCode::End => p.selected = p.entries.len().saturating_sub(1),
             KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => p.up(),
             KeyCode::Char('~') => p.enter(self.opts.home.clone()),
             KeyCode::Char('.') => p.toggle_hidden(),
@@ -1200,5 +1181,37 @@ mod tests {
         a.submit();
         assert!(a.status.contains("not connected"), "{}", a.status);
         assert_eq!(a.input.as_str(), "hello", "text must be kept");
+    }
+
+    #[test]
+    fn mark_read_clears_unread_in_the_open_chat_only() {
+        let mut a = app();
+        a.history.clear();
+        a.chats = vec![
+            Chat::parse(&rcv_item(3, 1, "rcvInvitation")["chatInfo"], 2).unwrap(),
+            Chat::parse(&rcv_item(4, 1, "rcvInvitation")["chatInfo"], 1).unwrap(),
+        ];
+        a.selected = 0;
+        a.handle(json!({"resp":{"type":"newChatItems","chatItems":[
+            rcv_item(3, 10, "rcvInvitation"), rcv_item(3, 11, "rcvInvitation"),
+            rcv_item(4, 20, "rcvInvitation")]}}));
+        // handle() already called mark_read for the open chat @3.
+        assert!(a.history["@3"].iter().all(|i| !i.unread));
+        assert!(a.history["@4"][0].unread, "other chats stay unread");
+    }
+
+    #[test]
+    fn link_in_command_answer_is_shown_and_kept() {
+        let mut a = app();
+        a.pending
+            .insert("5".into(), (Request::Command, Instant::now()));
+        a.handle(json!({"corrId":"5","resp":{"type":"invitation","connLinkInvitation":{
+            "connFullLink":"simplex:/invitation#full","connShortLink":"https://smp.example/i#short"}}}));
+        assert_eq!(
+            a.last_invite.as_deref(),
+            Some("https://smp.example/i#short")
+        );
+        assert!(a.status.contains("F6 copies"), "{}", a.status);
+        assert!(a.show_log);
     }
 }
