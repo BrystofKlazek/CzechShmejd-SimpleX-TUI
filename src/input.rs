@@ -1,6 +1,7 @@
 //! Single-line text editor with a cursor, and the interactive file picker.
 use crate::model::{human_size, one_line};
 use std::{
+    cell::Cell,
     fs,
     path::{Path, PathBuf},
 };
@@ -13,6 +14,8 @@ const MAX_INPUT: usize = 32 * 1024;
 pub struct LineEditor {
     text: String,
     cursor: usize,
+    /// Where the visible part starts (byte offset). Updated by `view` while drawing.
+    start: Cell<usize>,
 }
 
 impl LineEditor {
@@ -91,29 +94,46 @@ impl LineEditor {
     }
 
     /// The part of the text visible in `width` columns, and the cursor column in it.
+    /// The window stays where it was and moves only when the cursor would leave it.
     pub fn view(&self, width: usize) -> (String, u16) {
         let width = width.max(1);
         let w = |c: char| c.width().unwrap_or(0);
-        // Start far enough left that the cursor stays visible.
-        let mut start = self.cursor;
-        let mut used = 0;
-        for (i, c) in self.text[..self.cursor].char_indices().rev() {
-            if used + w(c) >= width {
+        // Cursor left of the window: start at the cursor.
+        let mut start = self.start.get().min(self.cursor);
+        while !self.text.is_char_boundary(start) {
+            start -= 1; // the text was edited since the last call
+        }
+        // Cursor right of the window: drop characters on the left until it fits.
+        let mut column: usize = self.text[start..self.cursor].chars().map(w).sum();
+        for c in self.text[start..self.cursor].chars() {
+            if column < width {
                 break;
             }
-            used += w(c);
-            start = i;
+            column -= w(c);
+            start += c.len_utf8();
         }
-        let mut shown = String::new();
-        let mut total = 0;
-        for c in self.text[start..].chars() {
-            if total + w(c) > width {
+        // Space left on the right (text deleted, box grew): show more on the left.
+        let mut total: usize = self.text[start..].chars().map(w).sum();
+        for c in self.text[..start].chars().rev() {
+            if total + w(c) >= width {
                 break;
             }
             total += w(c);
+            column += w(c);
+            start -= c.len_utf8();
+        }
+        self.start.set(start);
+
+        let mut shown = String::new();
+        let mut used = 0;
+        for c in self.text[start..].chars() {
+            if used + w(c) > width {
+                break;
+            }
+            used += w(c);
             shown.push(c);
         }
-        (shown, used as u16)
+        (shown, column as u16)
     }
 }
 
@@ -242,6 +262,63 @@ mod tests {
         e.home();
         let (s, x) = e.view(5);
         assert_eq!((s.as_str(), x), ("01234", 0));
+    }
+
+    #[test]
+    fn view_scrolls_only_at_the_edges() {
+        let mut e = LineEditor::default();
+        e.insert_str("0123456789");
+        let mut seen = vec![e.view(5)];
+        for _ in 0..6 {
+            e.left();
+            seen.push(e.view(5));
+        }
+        let seen: Vec<_> = seen.iter().map(|(s, x)| (s.as_str(), *x)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("6789", 4),
+                ("6789", 3), // the window stays, only the cursor moves
+                ("6789", 2),
+                ("6789", 1),
+                ("6789", 0),  // left edge
+                ("56789", 0), // now it scrolls
+                ("45678", 0),
+            ]
+        );
+        // Same to the right: cursor is at 4, the window shows 4-8.
+        for x in 1..=4 {
+            e.right();
+            assert_eq!(e.view(5), ("45678".into(), x));
+        }
+        e.right();
+        assert_eq!(e.view(5), ("56789".into(), 4));
+    }
+
+    #[test]
+    fn view_never_hides_text_after_deleting() {
+        let mut e = LineEditor::default();
+        e.insert_str("0123456789");
+        e.view(5);
+        for expected in ["5678", "4567", "3456", "2345", "1234", "0123"] {
+            e.backspace();
+            assert_eq!(e.view(5), (expected.into(), 4));
+        }
+        e.backspace();
+        assert_eq!(e.view(5), ("012".into(), 3));
+    }
+
+    #[test]
+    fn view_survives_edits_between_frames() {
+        let mut e = LineEditor::default();
+        e.insert_str("0123456789");
+        e.view(5); // the window starts at byte 6
+        e.set("aaaaažžžž".into()); // byte 6 is now inside a 'ž'
+        assert_eq!(e.view(5), ("žžžž".into(), 4));
+        e.take();
+        assert_eq!(e.view(5), (String::new(), 0));
+        e.insert_str("漢字漢字"); // two columns each
+        assert_eq!(e.view(5), ("漢字".into(), 4));
     }
 
     #[test]
