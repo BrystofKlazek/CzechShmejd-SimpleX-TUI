@@ -149,6 +149,9 @@ pub struct Picker {
     pub selected: usize,
     pub show_hidden: bool,
     pub error: Option<String>,
+    /// First visible row. Kept between frames by the renderer, so the list only scrolls
+    /// when the selection reaches the top or bottom edge.
+    pub offset: Cell<usize>,
 }
 
 impl Picker {
@@ -159,6 +162,7 @@ impl Picker {
             selected: 0,
             show_hidden: false,
             error: None,
+            offset: Cell::new(0),
         };
         p.refresh();
         p
@@ -199,6 +203,7 @@ impl Picker {
         self.entries
             .sort_by_key(|e| (!e.is_dir, e.label.to_lowercase()));
         self.selected = 0;
+        self.offset.set(0);
     }
 
     pub fn move_by(&mut self, delta: isize) {

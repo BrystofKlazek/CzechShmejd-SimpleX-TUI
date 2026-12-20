@@ -10,6 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
+use std::cell::Cell;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const ACCENT: Color = Color::Green;
@@ -100,6 +101,7 @@ fn sidebar(f: &mut Frame, a: &App, area: Rect) {
     let mut items = vec![];
     let mut selected_row = None;
     let mut last_kind = None;
+    let mut heading_row = 0;
     for (i, c) in a.chats.iter().enumerate() {
         if last_kind != Some(c.kind) {
             last_kind = Some(c.kind);
@@ -111,6 +113,7 @@ fn sidebar(f: &mut Frame, a: &App, area: Rect) {
             if !items.is_empty() {
                 items.push(ListItem::new(""));
             }
+            heading_row = items.len();
             items.push(ListItem::new(Span::styled(
                 title,
                 DIM.add_modifier(Modifier::BOLD),
@@ -118,6 +121,11 @@ fn sidebar(f: &mut Frame, a: &App, area: Rect) {
         }
         if i == a.selected {
             selected_row = Some(items.len());
+            // First chat of its section: scroll far enough up to keep the heading in view.
+            if items.len() == heading_row + 1 {
+                a.sidebar_offset
+                    .set(a.sidebar_offset.get().min(heading_row));
+            }
         }
         let mut spans = vec![Span::raw(c.name.clone())];
         if c.unread > 0 {
@@ -132,16 +140,38 @@ fn sidebar(f: &mut Frame, a: &App, area: Rect) {
         }
         items.push(item);
     }
-    let mut state = ListState::default();
-    state.select(selected_row);
+    let block = Block::default().borders(Borders::ALL);
+    scrolled_list(f, area, block, items, selected_row, &a.sidebar_offset);
+}
+
+/// A bordered list with the selected row highlighted. The first visible row is kept in
+/// `offset` between frames, so the view only scrolls when the selection reaches the top or
+/// bottom edge. (A fresh `ListState` every frame would keep the selection glued to the
+/// bottom edge while moving up.)
+fn scrolled_list(
+    f: &mut Frame,
+    area: Rect,
+    block: Block,
+    items: Vec<ListItem>,
+    selected: Option<usize>,
+    offset: &Cell<usize>,
+) {
+    let height = block.inner(area).height as usize;
+    // Never leave empty rows at the bottom while rows above are hidden (e.g. after the
+    // terminal got taller or the list got shorter).
+    let start = offset.get().min(items.len().saturating_sub(height));
+    let mut state = ListState::default()
+        .with_offset(start)
+        .with_selected(selected);
     f.render_stateful_widget(
         List::new(items)
-            .block(Block::default().borders(Borders::ALL))
+            .block(block)
             .highlight_style(Style::new().fg(Color::Black).bg(ACCENT))
             .highlight_symbol("> "),
         area,
         &mut state,
     );
+    offset.set(state.offset());
 }
 
 fn messages(f: &mut Frame, a: &App, area: Rect) {
@@ -352,8 +382,7 @@ fn picker(f: &mut Frame, a: &App, area: Rect) {
     } else if items.is_empty() {
         items.push(ListItem::new(Span::styled("(empty)", DIM)));
     }
-    let mut state = ListState::default();
-    state.select((!p.entries.is_empty()).then_some(p.selected));
+    let selected = (!p.entries.is_empty()).then_some(p.selected);
     let hidden = if p.show_hidden { "shown" } else { "hidden" };
     let title = format!(
         " Send file: {} ",
@@ -361,17 +390,83 @@ fn picker(f: &mut Frame, a: &App, area: Rect) {
     );
     let help =
         format!(" Enter send/open │ Backspace up │ ~ home │ . dotfiles {hidden} │ Esc close ");
-    f.render_stateful_widget(
-        List::new(items)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(title)
-                    .title_bottom(Line::styled(help, DIM)),
-            )
-            .highlight_style(Style::new().fg(Color::Black).bg(ACCENT))
-            .highlight_symbol("> "),
-        popup,
-        &mut state,
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .title_bottom(Line::styled(help, DIM));
+    scrolled_list(f, popup, block, items, selected, &p.offset);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::Options, model::Chat};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Draw a list of 50 numbered rows with `sel` selected; returns the first visible row.
+    fn draw_list(term: &mut Terminal<TestBackend>, offset: &Cell<usize>, sel: usize) -> usize {
+        term.draw(|f| {
+            let items = (0..50).map(|i| ListItem::new(i.to_string())).collect();
+            let block = Block::default().borders(Borders::ALL);
+            scrolled_list(f, f.area(), block, items, Some(sel), offset);
+        })
+        .unwrap();
+        offset.get()
+    }
+
+    #[test]
+    fn list_scrolls_only_at_the_edges() {
+        let mut term = Terminal::new(TestBackend::new(20, 12)).unwrap(); // 10 rows inside
+        let offset = Cell::new(0);
+        assert_eq!(draw_list(&mut term, &offset, 9), 0);
+        // Down past the bottom edge: the view follows, selection on the bottom row.
+        assert_eq!(draw_list(&mut term, &offset, 40), 31);
+        // Back up: the view stays put until the selection reaches the top row.
+        for sel in (31..40).rev() {
+            assert_eq!(draw_list(&mut term, &offset, sel), 31, "selected {sel}");
+        }
+        assert_eq!(draw_list(&mut term, &offset, 30), 30);
+    }
+
+    #[test]
+    fn list_fills_the_box_after_growing() {
+        let offset = Cell::new(31);
+        let mut term = Terminal::new(TestBackend::new(20, 32)).unwrap(); // 30 rows inside
+        assert_eq!(draw_list(&mut term, &offset, 45), 20);
+    }
+
+    #[test]
+    fn sidebar_shows_the_heading_above_the_first_chat() {
+        let d = std::env::temp_dir();
+        let mut a = App::new(Options {
+            port: 1,
+            files: d.clone(),
+            home: d.clone(),
+            cwd: d,
+            auto_images: false,
+            auto_limit: 0,
+            demo: true,
+        })
+        .unwrap();
+        a.chats = (0..30)
+            .map(|i| Chat {
+                id: format!("@{i}"),
+                name: format!("chat{i}"),
+                kind: ChatKind::Direct,
+                unread: 0,
+                ready: true,
+                note: None,
+            })
+            .collect();
+        let mut term = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        for sel in [25, 0] {
+            a.selected = sel;
+            term.draw(|f| sidebar(f, &a, f.area())).unwrap();
+        }
+        assert_eq!(a.sidebar_offset.get(), 0);
+        let top: String = (1..29)
+            .map(|x| term.backend().buffer()[(x, 1)].symbol().to_owned())
+            .collect();
+        assert!(top.contains("CONTACTS"), "{top:?}");
+    }
 }

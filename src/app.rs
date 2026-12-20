@@ -57,6 +57,8 @@ pub struct App {
     pub user: Option<(i64, String)>,
     pub chats: Vec<Chat>,
     pub selected: usize,
+    /// First visible row of the sidebar, kept between frames by the renderer.
+    pub sidebar_offset: Cell<usize>,
     pub history: HashMap<String, Vec<Item>>,
     pub input: LineEditor,
     pub status: String,
@@ -91,6 +93,7 @@ impl App {
             user: None,
             chats: vec![],
             selected: 0,
+            sidebar_offset: Cell::new(0),
             history: HashMap::new(),
             input: LineEditor::default(),
             status: String::new(),
