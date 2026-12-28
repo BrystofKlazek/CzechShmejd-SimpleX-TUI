@@ -1,7 +1,8 @@
 //! Rendering only: reads `App`, never changes chat state.
 use crate::{
     app::App,
-    model::{format_time, human_size, ChatKind, Delivery},
+    inline::{Inline, View},
+    model::{format_time, human_size, one_line, ChatKind, Delivery},
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -10,6 +11,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
+use ratatui_image::Image;
 use std::cell::Cell;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -53,10 +55,31 @@ pub fn draw(f: &mut Frame, a: &App) {
     if side > 0 {
         sidebar(f, a, panes[0]);
     }
+    // An open picture pane takes part of the chat's room: the right side on a wide
+    // terminal, the upper half on a narrow one.
+    let mut chat = panes[1];
+    if let Some(pane) = a.inline.as_ref().filter(|p| p.open().is_some()) {
+        let wide = chat.width >= 80;
+        let parts = Layout::default()
+            .direction(if wide {
+                Direction::Horizontal
+            } else {
+                Direction::Vertical
+            })
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(chat);
+        let (text, picture) = if wide {
+            (parts[0], parts[1])
+        } else {
+            (parts[1], parts[0])
+        };
+        chat = text;
+        image_pane(f, a, pane, picture);
+    }
     if a.show_log {
-        log(f, a, panes[1]);
+        log(f, a, chat);
     } else {
-        messages(f, a, panes[1]);
+        messages(f, a, chat);
     }
     input(f, a, rows[3]);
     footer(f, a, rows[4]);
@@ -321,6 +344,47 @@ fn scrolled(f: &mut Frame, a: &App, area: Rect, block: Block, lines: Vec<Line>) 
     );
 }
 
+/// The picture pane. The picture was prepared by the worker in `inline`; here it is only
+/// placed. The room inside the frame is left in `room`, so `tick` can ask for a new size.
+fn image_pane(f: &mut Frame, a: &App, pane: &Inline, area: Rect) {
+    let name = pane
+        .open()
+        .and_then(|p| p.file_name())
+        .map(|n| one_line(&n.to_string_lossy()))
+        .unwrap_or_default();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {name} "))
+        .title_bottom(Line::styled(" Esc closes ", DIM));
+    let inner = block.inner(area);
+    pane.room.set((inner.width, inner.height));
+    f.render_widget(block, area);
+    if a.picker.is_some() {
+        return; // the file picker is drawn over this area
+    }
+    match pane.view() {
+        View::Ready(picture) => {
+            let size = picture.area();
+            let centred = Rect::new(
+                inner.x + inner.width.saturating_sub(size.width) / 2,
+                inner.y + inner.height.saturating_sub(size.height) / 2,
+                size.width.min(inner.width),
+                size.height.min(inner.height),
+            );
+            f.render_widget(Image::new(picture), centred);
+        }
+        View::Loading => f.render_widget(Paragraph::new(Span::styled("Loading…", DIM)), inner),
+        View::Failed(e) => f.render_widget(
+            Paragraph::new(Span::styled(
+                format!("Cannot show this image: {e}"),
+                Style::new().fg(Color::Red),
+            ))
+            .wrap(Wrap { trim: false }),
+            inner,
+        ),
+    }
+}
+
 fn input(f: &mut Frame, a: &App, area: Rect) {
     let block = Block::default().borders(Borders::ALL);
     let inner = block.inner(area);
@@ -384,10 +448,7 @@ fn picker(f: &mut Frame, a: &App, area: Rect) {
     }
     let selected = (!p.entries.is_empty()).then_some(p.selected);
     let hidden = if p.show_hidden { "shown" } else { "hidden" };
-    let title = format!(
-        " Send file: {} ",
-        crate::model::one_line(&p.dir.to_string_lossy())
-    );
+    let title = format!(" Send file: {} ", one_line(&p.dir.to_string_lossy()));
     let help =
         format!(" Enter send/open │ Backspace up │ ~ home │ . dotfiles {hidden} │ Esc close ");
     let block = Block::default()
@@ -435,19 +496,95 @@ mod tests {
         assert_eq!(draw_list(&mut term, &offset, 45), 20);
     }
 
-    #[test]
-    fn sidebar_shows_the_heading_above_the_first_chat() {
+    fn app() -> App {
         let d = std::env::temp_dir();
-        let mut a = App::new(Options {
+        App::new(Options {
             port: 1,
             files: d.clone(),
             home: d.clone(),
             cwd: d,
             auto_images: false,
             auto_limit: 0,
+            image_viewer: None,
             demo: true,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The screen as text, one line per row.
+    fn screen(term: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn row_with(term: &Terminal<TestBackend>, text: &str) -> Option<usize> {
+        screen(term).iter().position(|row| row.contains(text))
+    }
+
+    #[test]
+    fn picture_pane_is_drawn_beside_the_chat() {
+        use crate::inline::tests::{pane, picture, wait};
+        let d = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.inline = Some(pane());
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| draw(f, &a)).unwrap();
+        assert_eq!(
+            row_with(&term, "Esc closes"),
+            None,
+            "closed pane takes no room"
+        );
+
+        let file = picture(d.path(), "kočka.png", 64, 64);
+        a.inline.as_mut().unwrap().show(&file).unwrap();
+        // The first frame only tells the pane how much room it has.
+        term.draw(|f| draw(f, &a)).unwrap();
+        assert!(row_with(&term, "Loading…").is_some());
+        let title = row_with(&term, "kočka.png").unwrap();
+        assert_eq!(
+            Some(title),
+            row_with(&term, "@"),
+            "same row as the chat's title"
+        );
+
+        wait(a.inline.as_mut().unwrap());
+        term.draw(|f| draw(f, &a)).unwrap();
+        assert_eq!(row_with(&term, "Loading…"), None);
+        let red = Color::Rgb(200, 30, 30);
+        let buf = term.backend().buffer();
+        let painted: Vec<u16> = (0..120)
+            .filter(|x| (0..30).any(|y| buf[(*x, y)].fg == red || buf[(*x, y)].bg == red))
+            .collect();
+        assert!(!painted.is_empty(), "the picture is on screen");
+        assert!(
+            painted[0] > 60,
+            "right of the chat, starts at {}",
+            painted[0]
+        );
+    }
+
+    #[test]
+    fn picture_pane_is_above_the_chat_on_a_narrow_terminal() {
+        use crate::inline::tests::{pane, picture};
+        let d = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.inline = Some(pane());
+        let file = picture(d.path(), "a.png", 8, 8);
+        a.inline.as_mut().unwrap().show(&file).unwrap();
+        let mut term = Terminal::new(TestBackend::new(70, 30)).unwrap();
+        term.draw(|f| draw(f, &a)).unwrap();
+        assert!(row_with(&term, "a.png").unwrap() < row_with(&term, "@").unwrap());
+    }
+
+    #[test]
+    fn sidebar_shows_the_heading_above_the_first_chat() {
+        let mut a = app();
         a.chats = (0..30)
             .map(|i| Chat {
                 id: format!("@{i}"),

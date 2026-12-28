@@ -1,6 +1,7 @@
 //! Application state and logic: talks to the backend through `api`, never draws.
 use crate::{
     api::{self, Backend},
+    inline::Inline,
     input::{LineEditor, Picker},
     model::{
         self, clean, describe_error, error_hint, one_line, redact, text, Attachment, Chat,
@@ -14,7 +15,7 @@ use serde_json::Value;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -31,6 +32,8 @@ pub struct Options {
     pub cwd: PathBuf,
     pub auto_images: bool,
     pub auto_limit: u64,
+    /// Program (and arguments) that shows images; `None` means a separate Kitty window.
+    pub image_viewer: Option<Vec<String>>,
     pub demo: bool,
 }
 
@@ -76,6 +79,8 @@ pub struct App {
     accepted: HashSet<i64>,
     previewed: HashSet<i64>,
     preview: Preview,
+    /// The picture pane (--inline-images). `None`: previews open in a separate window.
+    pub inline: Option<Inline>,
     pub picker: Option<Picker>,
     pub last_invite: Option<String>,
     pub quit: bool,
@@ -84,6 +89,7 @@ pub struct App {
 impl App {
     pub fn new(opts: Options) -> Result<Self> {
         let long_ago = Instant::now() - Duration::from_secs(3600);
+        let preview = Preview::new(opts.image_viewer.clone())?;
         let mut a = Self {
             auto_images: opts.auto_images,
             opts,
@@ -106,7 +112,8 @@ impl App {
             server_warning: None,
             accepted: HashSet::new(),
             previewed: HashSet::new(),
-            preview: Preview::new()?,
+            preview,
+            inline: None,
             picker: None,
             last_invite: None,
             quit: false,
@@ -117,6 +124,28 @@ impl App {
             a.connect();
         }
         Ok(a)
+    }
+
+    /// For --inline-images. Call once, after entering the alternate screen and before the
+    /// first key is read.
+    pub fn enable_picture_pane(&mut self) {
+        let window = "previews open in a separate window";
+        match Inline::detect() {
+            Ok(Some(pane)) => self.inline = Some(pane),
+            Ok(None) => self.note(&format!("This terminal cannot draw images; {window}")),
+            Err(e) => self.note(&format!("Picture pane unavailable ({e:#}); {window}")),
+        }
+    }
+
+    /// Shows an image: in the picture pane if there is one, otherwise in a separate window.
+    fn show_image(&mut self, path: &Path) {
+        let result = match self.inline.as_mut() {
+            Some(pane) => pane.show(path),
+            None => self.preview.show(path),
+        };
+        if let Err(e) = result {
+            self.note(&format!("Preview failed: {e:#}"));
+        }
     }
 
     pub fn connected(&self) -> bool {
@@ -221,6 +250,9 @@ impl App {
 
     /// Called from the main loop roughly every 50 ms.
     pub fn tick(&mut self) {
+        if let Some(e) = self.inline.as_mut().and_then(Inline::tick) {
+            self.note(&format!("Preview failed: {e}"));
+        }
         if self.opts.demo {
             return;
         }
@@ -623,9 +655,7 @@ impl App {
                 Some(p) => {
                     self.note(&format!("Downloaded: {}", one_line(&p.to_string_lossy())));
                     if self.auto_images && small_image && self.previewed.insert(f.id) {
-                        if let Err(e) = self.preview.show(&p) {
-                            self.note(&format!("Preview failed: {e:#}"));
-                        }
+                        self.show_image(&p);
                     }
                 }
                 None => self.note(&format!(
@@ -696,11 +726,7 @@ impl App {
             f.source.clone().filter(|p| p.is_absolute() && p.is_file())
         });
         match path {
-            Some(p) if f.image() => {
-                if let Err(e) = self.preview.show(&p) {
-                    self.note(&format!("Preview failed: {e:#}"));
-                }
-            }
+            Some(p) if f.image() => self.show_image(&p),
             Some(p) => {
                 let shown = one_line(&p.to_string_lossy());
                 let copied = copy_clipboard(&shown).is_ok();
@@ -732,7 +758,7 @@ impl App {
                 if self.opts.demo {
                     self.note(&format!("Demo: would send {p}"));
                     if model::is_image(&path) {
-                        let _ = self.preview.show(&path);
+                        self.show_image(&path);
                     }
                 } else if self.request(&api::send_message(&chat.id, "", Some(&p)), Request::Send) {
                     self.note(&format!("Sending {name} to {}…", chat.title()));
@@ -813,9 +839,7 @@ impl App {
             }
             "/demo-image" if self.opts.demo => {
                 let p = model::expand_path(arg, &self.opts.home, &self.opts.cwd);
-                if let Err(e) = self.preview.show(&p) {
-                    self.note(&format!("Preview failed: {e:#}"));
-                }
+                self.show_image(&p);
             }
             "/quit" | "/q" => self.quit = true,
             "/help" | "/h" | "/?" => self.show_help(),
@@ -876,11 +900,7 @@ impl App {
                     .find_map(|f| f.complete_path(&self.opts.files))
             });
         match path {
-            Some(p) => {
-                if let Err(e) = self.preview.show(&p) {
-                    self.note(&format!("Preview failed: {e:#}"));
-                }
-            }
+            Some(p) => self.show_image(&p),
             None => self.note("No downloaded image in this chat (use /receive ID first)"),
         }
     }
@@ -994,8 +1014,11 @@ impl App {
             KeyCode::Home => self.input.home(),
             KeyCode::End => self.input.end(),
             KeyCode::Esc => {
+                let pane = self.inline.as_mut().filter(|p| p.open().is_some());
                 if self.show_log {
                     self.show_log = false;
+                } else if let Some(pane) = pane {
+                    pane.close();
                 } else {
                     self.input.clear();
                 }
@@ -1118,6 +1141,7 @@ mod tests {
             cwd: d,
             auto_images: false,
             auto_limit: 20_000_000,
+            image_viewer: None,
             demo: true,
         })
         .unwrap()
@@ -1201,6 +1225,23 @@ mod tests {
         // handle() already called mark_read for the open chat @3.
         assert!(a.history["@3"].iter().all(|i| !i.unread));
         assert!(a.history["@4"][0].unread, "other chats stay unread");
+    }
+
+    #[test]
+    fn images_go_to_the_picture_pane_and_esc_closes_it_first() {
+        use crate::inline::tests::{pane, picture};
+        let d = tempfile::tempdir().unwrap();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut a = app();
+        a.inline = Some(pane());
+        a.input.set("draft".into());
+        a.show_image(&picture(d.path(), "a.png", 4, 4));
+        assert!(a.inline.as_ref().unwrap().open().is_some());
+        a.key(esc);
+        assert!(a.inline.as_ref().unwrap().open().is_none());
+        assert_eq!(a.input.as_str(), "draft", "first Esc only closes the pane");
+        a.key(esc);
+        assert_eq!(a.input.as_str(), "");
     }
 
     #[test]

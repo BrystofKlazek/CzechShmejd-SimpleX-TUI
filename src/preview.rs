@@ -1,6 +1,9 @@
-//! Image preview in one separate, reusable Kitty window.
+//! Image preview in a separate window.
 //!
-//! The TUI writes the canonical path of the image to show into `image.json` inside a
+//! With `--image-viewer CMD` the image is handed to that program: `CMD /path/to/image`,
+//! started directly (no shell), one viewer at a time.
+//!
+//! Without it, one reusable Kitty window is used. The TUI writes the canonical path of the image to show into `image.json` inside a
 //! private temp directory (mode 0700, created by `tempfile`). The viewer is this same
 //! binary started as `cechsmejd-tui --viewer DIR` inside a new Kitty window; it polls that
 //! file and renders with `kitten icat` (Kitty's own image tool, written in Go). We never
@@ -18,20 +21,39 @@ use std::{
 pub struct Preview {
     dir: tempfile::TempDir,
     child: Option<Child>,
+    /// Program and arguments of the user's own image viewer; `None` means the Kitty window.
+    viewer: Option<Vec<String>>,
 }
 
 impl Preview {
-    pub fn new() -> Result<Self> {
+    pub fn new(viewer: Option<Vec<String>>) -> Result<Self> {
         Ok(Self {
             dir: tempfile::Builder::new()
                 .prefix("cechsmejd-preview")
                 .tempdir()?,
             child: None,
+            viewer,
         })
     }
 
     pub fn show(&mut self, path: &Path) -> Result<()> {
-        let data = serde_json::to_vec(&path.canonicalize()?)?;
+        // Canonical paths are absolute, so the viewer can't mistake one for an option.
+        let path = path.canonicalize()?;
+        if let Some((program, args)) = self.viewer.as_ref().and_then(|v| v.split_first()) {
+            let child = Command::new(program)
+                .args(args)
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("could not start the image viewer `{program}`"))?;
+            // One viewer at a time: the new image replaces the old window.
+            self.stop();
+            self.child = Some(child);
+            return Ok(());
+        }
+        let data = serde_json::to_vec(&path)?;
         // Write + rename so the viewer never reads a half-written file.
         fs::write(self.dir.path().join("next"), data)?;
         fs::rename(
@@ -57,14 +79,19 @@ impl Preview {
         }
         Ok(())
     }
-}
 
-impl Drop for Preview {
-    fn drop(&mut self) {
+    /// Closes the viewer window we started, if it is still open.
+    fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -104,4 +131,59 @@ fn render(path: &Path) -> Result<()> {
     }
     io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(dir: &Path) -> PathBuf {
+        let p = dir.join("my fotka ěš.png");
+        fs::write(&p, b"x").unwrap();
+        p
+    }
+
+    #[test]
+    fn own_viewer_gets_the_path_as_one_argument() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("out");
+        fs::create_dir(&out).unwrap();
+        // Stand-in for a viewer: `cp --target-directory=OUT PATH` copies what it was given.
+        let viewer = vec![
+            "cp".to_owned(),
+            format!("--target-directory={}", out.display()),
+        ];
+        let mut p = Preview::new(Some(viewer)).unwrap();
+        p.show(&image(d.path())).unwrap();
+        assert!(p.child.as_mut().unwrap().wait().unwrap().success());
+        assert!(out.join("my fotka ěš.png").is_file());
+    }
+
+    #[test]
+    fn own_viewer_is_replaced_by_the_next_image_and_closed_at_the_end() {
+        let d = tempfile::tempdir().unwrap();
+        let img = image(d.path());
+        // Stand-in for a viewer window that stays open: `tail -f PATH` never ends by itself.
+        let mut p = Preview::new(Some(vec!["tail".to_owned(), "-f".to_owned()])).unwrap();
+        p.show(&img).unwrap();
+        let first = p.child.as_ref().unwrap().id();
+        assert!(Path::new(&format!("/proc/{first}")).exists());
+        p.show(&img).unwrap();
+        let second = p.child.as_ref().unwrap().id();
+        assert!(!Path::new(&format!("/proc/{first}")).exists());
+        assert!(Path::new(&format!("/proc/{second}")).exists());
+        drop(p);
+        assert!(!Path::new(&format!("/proc/{second}")).exists());
+    }
+
+    #[test]
+    fn missing_viewer_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = Preview::new(Some(vec!["no-such-viewer-cechsmejd".to_owned()])).unwrap();
+        let e = p.show(&image(d.path())).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("no-such-viewer-cechsmejd"),
+            "{e:#}"
+        );
+    }
 }

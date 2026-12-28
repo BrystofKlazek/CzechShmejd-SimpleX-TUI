@@ -17,7 +17,9 @@ cechsmejd-tui  ──(WebSocket, 127.0.0.1 only)──  simplex-chat -p 5225  �
 ## Requirements
 
 - Linux, Rust (`cargo`), and the official `simplex-chat` CLI in `PATH`
-- Kitty, for image previews (everything else works in any terminal)
+- For image previews, one of: a terminal with Kitty or sixel graphics (`--inline-images`),
+  Kitty itself, or any image viewer you choose with `--image-viewer`. Everything else works
+  in any terminal.
 - Optional: `wl-copy` (copying invitation links), Docker (local test network)
 
 ## Setup
@@ -91,7 +93,16 @@ received, `✗` failed. Contacts that are not connected yet (for example the pre
 "Ask SimpleX Team" contact) are greyed out, and the TUI refuses to send to them. Sending
 would start a connection through whatever servers that contact's link names.
 
-Options: `--port PORT` and `--files DIR` must match the backend. `backend.sh` prints the
+Options: `--inline-images` shows images in a pane inside the TUI, beside the chat (above it
+on a narrow terminal); Esc closes the pane. It is used only if the terminal itself reports
+Kitty or sixel graphics when asked at start. Otherwise previews open in a separate window,
+as without the option. The two options can be combined: the pane where it works, your
+viewer where it doesn't.
+`--image-viewer CMD` shows images with your own viewer instead of a Kitty window,
+for example `--image-viewer imv` or `--image-viewer 'feh --scale-down'`. The image path is
+added as the last argument and the program is started directly, without a shell, so the
+command is split at spaces and quoting inside it is not supported.
+`--port PORT` and `--files DIR` must match the backend. `backend.sh` prints the
 exact command if you change `SX_TUI_HOME` or `SX_TUI_PORT`.
 
 ## Files
@@ -111,10 +122,18 @@ TUI recognises it and shows a hint.
 - Automatic downloads only happen for images, below the size limit, when auto mode is on,
   and in response to real backend events. Completion is detected by the backend's
   `rcvFileComplete` event, never by watching file sizes.
-- Previews open in one separate, reusable Kitty window (`kitten icat`). Image decoding of
-  files from other people is an attack surface, so auto preview is off by default. Turn it
-  on only for contacts you trust.
-- Nothing received is ever executed or opened in another program.
+- Previews open in one separate, reusable Kitty window (`kitten icat`), or in the program
+  given with `--image-viewer` (one window at a time: the next image replaces it, and it is
+  closed when the TUI quits). Image decoding of files from other people is an attack
+  surface, so auto preview is off by default. Turn it on only for contacts you trust.
+- With `--inline-images` the TUI decodes images **itself** (Rust decoders for PNG, JPEG,
+  WebP, GIF and BMP), instead of leaving that to another program. That is why the pane is
+  opt-in. Decoding runs in a worker thread with limits (16384 pixels per side, 512 MiB of
+  memory); a decoder that crashes is reported in the pane and the TUI keeps running.
+  Animated GIFs show their first frame.
+- Nothing received is ever executed. The only program a received file is handed to is the
+  image viewer, and only for files with an image extension. Use a real image viewer for
+  `--image-viewer`, not a generic opener such as `xdg-open`, which picks a program by itself.
 - Image previews only read files inside the managed files folder (path traversal check).
 
 ## Security notes
@@ -150,7 +169,8 @@ been tested.
 | `src/app.rs` | State and logic: backend events, commands, file handling, reconnect |
 | `src/ui.rs` | Drawing (ratatui), no state changes |
 | `src/input.rs` | Line editor and file picker |
-| `src/preview.rs` | The Kitty preview window |
+| `src/preview.rs` | The image preview window (Kitty, or your own viewer) |
+| `src/inline.rs` | The picture pane inside the TUI and its decoding thread |
 | `src/demo.rs` | Offline demo data, built from the same JSON shapes as the real backend sends |
 | `backend.sh` | Safe startup of the official backend |
 | `dev/lab.sh` | Local test network for development |
@@ -195,10 +215,23 @@ servers (official Docker images):
 
 The Kitty preview viewer was started inside Kitty, where it emitted the image and re-rendered
 when the window was resized. Nobody has yet confirmed visually that previews look right.
+`--image-viewer` is covered by unit tests with stand-in programs (the path arrives as one
+argument, the old window is replaced and closed); it has not been tried with a real viewer.
+
+The picture pane is covered by unit tests (fitting, resizing, broken and oversized files,
+layout) and was run in a simulated terminal that answers the capability query like Kitty,
+like a sixel terminal, like a terminal without graphics, and not at all. The first two
+produced real Kitty and sixel image data; the other two fell back to the viewer. The same
+holds with a misleading `TERM_PROGRAM` inherited from another terminal: the terminal's own
+answer chooses the protocol. Nobody has yet looked at the pane in a real terminal.
 
 ## Not done yet / known limitations
 
-- Inline images in the TUI (planned: `ratatui-image`, which needs ratatui 0.30).
+- The picture pane shows one image at a time; images are not drawn inside the chat history.
+- Terminals that support only iTerm2's image protocol and do not report sixel get the
+  separate window, not the pane.
+- With `--inline-images`, a terminal that never answers the capability query delays the
+  start by 2 seconds and loses the first key press (a limitation of `ratatui-image`).
 - Sent images arrive as file attachments, not as inline images, in official apps. Sending
   them as images needs a thumbnail.
 - No replies, editing, deletion, reactions, search, notifications or TOML config yet.

@@ -118,8 +118,4 @@ in `dev/lab.sh`. Use one WebSocket client per backend at a time: clients share a
 - [ ] Study the projects from the brief (license, maintenance, what they do well):
       saschadaemgen/simplex-tui, floscodes/simplex-tui, a1akris/simploxide, ulyssa/iamb.
       Nothing has been borrowed from them so far.
-- [ ] Inline image pane with `ratatui-image` 9.0.0 (works with our ratatui 0.29; disable the
-      default `chafa-dyn` feature so decoding stays in Rust). Upgrade to ratatui 0.30 only if needed.
-
-## Docs
-- [ ] README says inline images need ratatui 0.30; wrong, `ratatui-image` 9.0.0 supports 0.29.
+- [x] Inline image pane with `ratatui-image` 9.0.0 (`--inline-images`).

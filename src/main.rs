@@ -6,11 +6,13 @@
 //! - `app`     state and logic (events, commands, files)
 //! - `ui`      drawing with ratatui
 //! - `input`   line editor and file picker
-//! - `preview` separate Kitty window for images
+//! - `inline`  picture pane inside the TUI (--inline-images), with its worker thread
+//! - `preview` separate window for images (Kitty, or the program given with --image-viewer)
 //! - `demo`    offline demo data
 mod api;
 mod app;
 mod demo;
+mod inline;
 mod input;
 mod model;
 mod preview;
@@ -38,6 +40,10 @@ Usage: cechsmejd-tui [OPTIONS]
   --files DIR         backend's --files-folder (default ~/.local/share/cechsmejd-tui/files)
   --auto-images       start with automatic image download + preview enabled (F7 toggles)
   --auto-limit MB     max size of automatically downloaded images (default 20)
+  --inline-images     show images in a pane inside the TUI, if the terminal can draw them
+                      (Kitty or sixel graphics); otherwise in a separate window
+  --image-viewer CMD  the separate window: this program instead of a Kitty window,
+                      e.g. imv, or 'feh --scale-down' (the image path is added at the end)
   --demo              offline demo, no backend needed
   --help              this text";
 
@@ -56,6 +62,9 @@ struct Cli {
     files: Option<PathBuf>,
     auto_images: bool,
     auto_limit_mb: u64,
+    inline_images: bool,
+    /// Program and its arguments; `None` means the Kitty window.
+    image_viewer: Option<Vec<String>>,
     demo: bool,
     help: bool,
 }
@@ -68,6 +77,8 @@ impl Default for Cli {
             files: None,
             auto_images: false,
             auto_limit_mb: 20,
+            inline_images: false,
+            image_viewer: None,
             demo: false,
             help: false,
         }
@@ -91,12 +102,25 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli> {
             "--auto-limit" => {
                 cli.auto_limit_mb = value()?.parse().context("--auto-limit must be a number")?
             }
+            "--inline-images" => cli.inline_images = true,
+            "--image-viewer" => cli.image_viewer = Some(viewer_command(&value()?)?),
             "--demo" => cli.demo = true,
             "--help" | "-h" => cli.help = true,
             _ => bail!("unknown argument {arg}\n\n{USAGE}"),
         }
     }
     Ok(cli)
+}
+
+/// Splits `feh --scale-down` into the program and its arguments. Deliberately simple: words
+/// are separated by spaces and there is no quoting, because the command never goes through
+/// a shell.
+fn viewer_command(s: &str) -> Result<Vec<String>> {
+    let words: Vec<String> = s.split_whitespace().map(String::from).collect();
+    if words.is_empty() {
+        bail!("--image-viewer needs a program name");
+    }
+    Ok(words)
 }
 
 fn main() -> Result<()> {
@@ -126,6 +150,7 @@ fn main() -> Result<()> {
         home,
         auto_images: cli.auto_images,
         auto_limit: cli.auto_limit_mb.saturating_mul(1_000_000),
+        image_viewer: cli.image_viewer,
         demo: cli.demo,
     };
     if !opts.demo {
@@ -135,16 +160,25 @@ fn main() -> Result<()> {
         opts.files = opts.files.canonicalize()?;
     }
 
+    let inline_images = cli.inline_images;
     let mut app = App::new(opts)?;
 
     // Restore the terminal even if we panic, otherwise the shell is left in raw mode.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // A crashed image decoder is caught and reported in the picture pane; the TUI goes on.
+        if std::thread::current().name() == Some(inline::WORKER) {
+            return;
+        }
         restore_terminal();
         default_hook(info);
     }));
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    if inline_images {
+        // Must happen here: after the screen switch, before the first key is read.
+        app.enable_picture_pane();
+    }
     let result = run(&mut app);
     restore_terminal();
     result
@@ -188,6 +222,30 @@ mod tests {
         let c = parse("--port 5301 --viewer /tmp/x").unwrap();
         assert_eq!(c.viewer, Some(PathBuf::from("/tmp/x")));
         assert_eq!(c.port, 5301);
+    }
+
+    #[test]
+    fn image_viewer_is_split_into_program_and_arguments() {
+        let c = parse("--image-viewer imv").unwrap();
+        assert_eq!(c.image_viewer, Some(vec!["imv".to_owned()]));
+        // On a real command line the quotes make this one word; the helper above can't.
+        let args = ["--image-viewer", "feh  --scale-down", "--port", "5301"];
+        let c = parse_args(args.map(String::from)).unwrap();
+        assert_eq!(
+            c.image_viewer,
+            Some(vec!["feh".to_owned(), "--scale-down".to_owned()])
+        );
+        assert_eq!(c.port, 5301);
+        assert!(parse_args(["--image-viewer", " "].map(String::from)).is_err());
+        assert!(parse("--image-viewer").is_err());
+    }
+
+    #[test]
+    fn picture_pane_and_own_viewer_can_be_combined() {
+        let c = parse("--inline-images --image-viewer imv").unwrap();
+        assert!(c.inline_images);
+        assert_eq!(c.image_viewer, Some(vec!["imv".to_owned()]));
+        assert!(!parse("").unwrap().inline_images);
     }
 
     #[test]
