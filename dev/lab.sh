@@ -8,7 +8,7 @@
 #   dev/lab.sh down      stop backends and servers (data is kept)
 #   dev/lab.sh clean     down + delete all lab data and Docker volumes
 #
-# Then e.g.:  cargo run -- --port 5301 --files "$LAB/alice/files"
+# Then e.g.:  cargo run -- --no-start --port 5301 --files "${LAB:-${XDG_CACHE_HOME:-$HOME/.cache}/cechsmejd-lab}/alice/files"
 set -euo pipefail
 umask 077
 LAB=${LAB:-"${XDG_CACHE_HOME:-$HOME/.cache}/cechsmejd-lab"}

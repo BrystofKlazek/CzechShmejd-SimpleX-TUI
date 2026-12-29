@@ -25,20 +25,28 @@ cechsmejd-tui  ──(WebSocket, 127.0.0.1 only)──  simplex-chat -p 5225  �
 ## Setup
 
 ```sh
-cargo build --release
-./target/release/cechsmejd-tui --demo      # offline demo, no backend needed
+cargo install --path . --locked
+cechsmejd-tui --demo                       # offline demo, no backend needed
 ```
 
-### 1. Create a separate profile
+Cargo installs one executable, normally in `~/.cargo/bin`. Put that directory on `PATH`.
+Install the official `simplex-chat` CLI separately for live chat.
+
+### 1. Choose a profile
 
 ```sh
-./backend.sh init
+cechsmejd-tui setup
 ```
 
-This opens the official CLI on a **separate** database in `~/.local/share/cechsmejd-tui/`,
-so your normal `~/.simplex` profile is left alone. Choose a display name, then add your
-servers. The fingerprint and password come from your server setup; they are stored only in
-the SimpleX database, never in this project:
+Choose your **existing SimpleX CLI profile**, a separate profile (default), a custom
+database prefix or connect-only mode. Back up existing profiles and quit other clients
+before using them. Selecting a database does not import it, copy it or create a new identity.
+If you already used the separate profile with the old launcher, you can skip setup.
+
+The separate option (`cechsmejd-tui init` for short) opens the official CLI on
+`~/.local/share/cechsmejd-tui/profile/simplex`, leaving `~/.simplex` alone. Choose a
+display name if asked, then add your servers. The fingerprint and password come from your
+server setup; the launcher never saves them in its settings:
 
 ```text
 /smp test smp://FINGERPRINT:PASSWORD@smp.example.org:5223
@@ -48,12 +56,24 @@ the SimpleX database, never in this project:
 /quit
 ```
 
-### 2. Run the backend and the TUI
+### 2. Start the chat
 
 ```sh
-./backend.sh run                 # terminal 1: keep it open, Ctrl+C stops it
-./target/release/cechsmejd-tui   # terminal 2
+cechsmejd-tui
 ```
+
+The TUI starts `simplex-chat` and stops it when you quit. If the process holding the
+selected database already owns the local API port, the TUI connects without taking over
+its lifetime. It refuses to start a second backend on an open database or use an unrelated
+listener. For a manually managed backend, including one that needs interactive prompts:
+
+```sh
+cechsmejd-tui backend            # terminal 1; Ctrl+C stops the backend
+cechsmejd-tui --no-start         # terminal 2; connect only
+```
+
+`cechsmejd-tui check` runs the startup checks without starting SimpleX. For a saved
+connect-only configuration it checks for a local listener instead.
 
 ### 3. Disable the preset public servers
 
@@ -102,8 +122,16 @@ viewer where it doesn't.
 for example `--image-viewer imv` or `--image-viewer 'feh --scale-down'`. The image path is
 added as the last argument and the program is started directly, without a shell, so the
 command is split at spaces and quoting inside it is not supported.
-`--port PORT` and `--files DIR` must match the backend. `backend.sh` prints the
-exact command if you change `SX_TUI_HOME` or `SX_TUI_PORT`.
+`--port PORT` and `--files DIR` apply to both the TUI and a backend it starts. In
+connect-only mode they must match the external backend. Use a private downloads directory
+you own (0700). `setup` and `init` remember the profile choice, port and files directory
+in `launcher.json` under `SX_TUI_HOME` (default `~/.local/share/cechsmejd-tui`). Other
+commands override those choices for one run only. `--port` takes precedence over
+`SX_TUI_PORT`, then the saved port, then 5225.
+
+For the initial interactive CLI session only, `SX_TUI_SMP` and `SX_TUI_XFTP` optionally
+supply your own server URIs. These may contain passwords visible in process arguments;
+do not use them on a shared machine.
 
 ## Files
 
@@ -111,9 +139,9 @@ exact command if you change `SX_TUI_HOME` or `SX_TUI_PORT`.
 folder (default `/tmp`) and then *renames* them into the files folder. On most modern
 systems `/tmp` is tmpfs and `/home` is another filesystem or Btrfs subvolume, so rename
 fails with `Invalid cross-device link`. This was reproduced on the development machine;
-it is a limitation of the official backend. `backend.sh` avoids it: temp and files
-folders live side by side in `~/.local/share/cechsmejd-tui/`, and before starting it
-performs a real rename test (`mv --no-copy`, falling back to a hard-link test). If the
+it is a limitation of the official backend. The Rust launcher avoids it: temp and files
+folders live side by side in `~/.local/share/cechsmejd-tui/` by default, and before
+starting it performs a real rename test between the configured folders. If the
 test fails, it refuses to start and explains why. If the error ever appears anyway, the
 TUI recognises it and shows a hint.
 
@@ -143,22 +171,30 @@ TUI recognises it and shows a hint.
   refuses to connect if the port is listening on any other address. Never forward the port.
 - All WebSocket clients of one backend share one event stream. Run only one client
   (one TUI) per backend, or messages will appear to go missing.
-- `backend.sh` refuses to start a second backend on a database that is already open,
+- The launcher checks `/proc` for other processes using the database before startup,
   refuses root, and uses `umask 077`.
 - Backend errors are reduced to type and message text, and server passwords are stripped
   before anything is displayed. Raw backend JSON is never shown or logged, because it
   can contain keys, passwords and file descriptions.
 - Message text and file names are stripped of terminal control characters.
 - **Known backend issue:** when a download fails in the rename step, the decrypted file is
-  left in the backend's temp folder. With `backend.sh` that folder is private (0700). The
+  left in the backend's temp folder. With the built-in launcher that folder is private (0700). The
   official CLI's default `/tmp` leaves such files readable by other local users
   (`/tmp/*_rcv.xftp/xftp.decrypted`).
 
 ### Using your existing profile
 
-`./backend.sh run existing` uses `~/.simplex` instead of the separate profile. Quit every
-other client using it first (the script checks) and back it up first. This mode has not
-been tested.
+```sh
+cechsmejd-tui setup --profile existing        # remember ~/.simplex/simplex_v1
+cechsmejd-tui setup --database ~/backup/bob   # instead use bob_chat.db and bob_agent.db
+cechsmejd-tui --profile separate              # one run with the isolated profile
+```
+
+Both database files must exist. `--database` also accepts the path to either file.
+Use the same `--files DIR` as before to find earlier relative-path downloads. Only use
+profiles compatible with your installed SimpleX CLI. The official backend can migrate
+databases. Back up **both files** first; if a migration needs approval, use
+`cechsmejd-tui backend` to review the prompt. The launcher never approves it for you.
 
 ## How the code is organised
 
@@ -172,7 +208,7 @@ been tested.
 | `src/preview.rs` | The image preview window (Kitty, or your own viewer) |
 | `src/inline.rs` | The picture pane inside the TUI and its decoding thread |
 | `src/demo.rs` | Offline demo data, built from the same JSON shapes as the real backend sends |
-| `backend.sh` | Safe startup of the official backend |
+| `src/backend.rs` | Profile setup, safety checks and startup/shutdown of the official backend |
 | `dev/lab.sh` | Local test network for development |
 
 Flow: `main` loops every 50 ms: `app.tick()` reads backend messages, then `ui::draw`, then
@@ -185,8 +221,8 @@ by correlation id.
 ```sh
 cargo test && cargo clippy --all-targets
 dev/lab.sh up && dev/lab.sh connect     # local SMP+XFTP in Docker, profiles alice/bob
-cargo run -- --port 5301 --files ~/.cache/cechsmejd-lab/alice/files
-cargo run -- --port 5302 --files ~/.cache/cechsmejd-lab/bob/files   # second terminal
+cargo run -- --no-start --port 5301 --files ~/.cache/cechsmejd-lab/alice/files
+cargo run -- --no-start --port 5302 --files ~/.cache/cechsmejd-lab/bob/files   # second terminal
 dev/lab.sh clean
 ```
 
@@ -207,10 +243,8 @@ servers (official Docker images):
   not been exercised beyond the demo.
 - **Files:** uploading by relative path with Tab completion through names containing spaces
   and Czech characters; upload progress and completion; manual and automatic downloads; the
-  cross-device failure (reproduced) and its fix via `backend.sh`.
+  cross-device failure (reproduced) and its workaround using adjacent temp and files folders.
 - **Server safety:** the preset-server warning and `/presets off`.
-- **backend.sh:** init, run, rename probe, database-in-use, port-in-use and missing-profile
-  checks.
 - **Demo:** the demo, narrow terminals (sidebar hides below 50 columns) and resizing.
 
 The Kitty preview viewer was started inside Kitty, where it emitted the image and re-rendered

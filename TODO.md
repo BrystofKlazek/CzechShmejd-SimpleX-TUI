@@ -33,7 +33,7 @@ Build message selection and history navigation before adding actions on messages
 - [ ] **Investigate failed transfer leftovers.** `simplex-chat` can leave decrypted data
       in `~/.local/share/cechsmejd-tui/tmp/` after a failure. Check whether `simplexmq`
       expires it and how to identify resumable transfers. Only then consider removing
-      abandoned `*_rcv.xftp` and `*_snd.xftp` folders at startup in `backend.sh`.
+      abandoned `*_rcv.xftp` and `*_snd.xftp` folders at backend startup.
       Seven days is a possible minimum age, not proof that a folder is safe to remove.
 
 ## 0.3 — Internal structure and configuration
@@ -93,6 +93,25 @@ Build message selection and history navigation before adding actions on messages
 - [ ] Draw images inside chat history using the new viewport, with a fallback for
       terminals without graphics support.
 
+## Installation and releases
+
+Use Cargo directly for development and release builds. No Makefile needed.
+Users installing a binary release should not need Rust, Cargo or Make.
+
+- [ ] Package a Linux x86_64 archive with `cechsmejd-tui`, `install.sh`
+      and the README. Document the minimum supported Linux runtime. Add ARM64 later.
+- [ ] Install the single executable under `~/.local/bin` without root. Support
+      upgrades and removal without deleting profiles or downloads.
+- [x] Include the launcher in `cargo install`, detect missing `simplex-chat` and keep
+      `--demo` usable without it. The official backend is still a separate dependency.
+- [x] Offer first-run profile setup and start the backend automatically for single-terminal
+      use. Stop only a backend the TUI started, never one the user runs separately.
+- [ ] On version tags, run tests in GitHub Actions, build with `cargo build --release --locked`
+      and publish archives and SHA-256 checksums to GitHub Releases. Releases stay private
+      while the repository is private.
+- [ ] Test installation, startup, upgrades and removal on a clean system without build tools.
+- [ ] Package the prebuilt binary for Arch/CachyOS first, then Debian/Ubuntu and Fedora.
+
 ## Integration and manual testing
 
 Automate these scenarios with the isolated Alice/Bob profiles and local SMP/XFTP servers
@@ -104,7 +123,7 @@ in `dev/lab.sh`. Use one WebSocket client per backend at a time: clients share a
       in the same open chat without a manual refresh.
 - [ ] A download fails. Bob retries it successfully without restarting the TUI.
 - [ ] Manually exercise group chat inside the TUI, not just through the backend API.
-- [ ] Test `./backend.sh run existing` only after backing up the profile and closing
+- [ ] Test `cechsmejd-tui --profile existing` on a personal profile only after backing it up and closing
       every other client using it.
 - [ ] Check the picture pane visually in Kitty, foot, WezTerm and Konsole, including
       resizing and fallback to a separate viewer where needed.

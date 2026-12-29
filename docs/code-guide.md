@@ -11,7 +11,7 @@
 5. Turning SimpleX's data into Rust data (`model.rs`)
 6. The brain (`app.rs`)
 7. Drawing the screen (`ui.rs`, `input.rs`)
-8. Files, image previews and `backend.sh`
+8. Files, image previews and `backend.rs`
 9. How it was tested
 
 At the end: a glossary and a map of where to change things.
@@ -106,11 +106,11 @@ When something happens on its own, SimpleX sends an **event**, which has no labe
 
 That's the whole conversation: **commands go out, answers and events come in.** Everything in our program is either preparing a command, reacting to an answer or event, or drawing the result.
 
-## Why `backend.sh` exists
+## Why `backend.rs` exists
 
-Because `simplex-chat` is a separate program, someone has to start it with the right settings. `backend.sh` does that and adds safety checks:
+Because `simplex-chat` is a separate program, someone has to start it with the right settings. The Rust launcher does that and adds safety checks:
 
-- **Separate profile:** it uses its own database folder, so testing can't damage your normal `~/.simplex` profile.
+- **Profile selection:** it defaults to a separate database. Use `cechsmejd-tui setup` to choose an existing CLI profile, a custom prefix or a running backend.
 - **Download folders:** it keeps the temp and download folders side by side, so the download bug from Part 8 can't happen.
 - **Refusals:** it won't start if another program already has the same database open; two programs writing one database can corrupt it.
 
@@ -389,66 +389,23 @@ mod tests {
 
 # Part 3: Starting up and the main loop (`main.rs`)
 
-`main.rs` is short, about 120 lines. It prepares everything, then runs one simple loop until you quit.
+`main.rs` prepares the process and runs one loop until you quit.
 
-## Step 1: is this the image viewer?
+## Step 1: set the process permissions
 
-```rust
-if args.first().map(String::as_str) == Some("--viewer") {
-    let dir = args.get(1).context("missing viewer directory")?;
-    return preview::worker(Path::new(dir));
-}
-```
+Before creating any threads, the program refuses root and sets a private file-creation mask (`umask 077`). SimpleX inherits the mask, so newly created profiles and downloads are private from the start.
 
-The same program file has two jobs. Started normally, it is the chat client. Started as `cechsmejd-tui --viewer DIR`, it is the image viewer that runs inside the separate Kitty window (Part 8). **Why one program:** there is nothing extra to install and the two versions can never mismatch.
+## Step 2: read the options
 
-## Step 2: refuse to run as root
+`parse_args` separates commands (`setup`, `init`, `check`, `backend`) from options. Without a command the TUI opens. The internal `--viewer DIR` option runs the Kitty viewer instead (Part 8).
 
-```rust
-if fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false) {
-    bail!("refusing to run as root");
-}
-```
+## Step 3: select the profile
 
-`/proc/self` is a Linux folder describing the running program; its owner is the user running it, and user id 0 is root. A chat client never needs root, and running one as root would make any bug far more dangerous. `bail!` (from `anyhow`) stops the program with that message.
+`backend::launch` resolves saved settings, environment variables and command-line overrides. Only `setup` and `init` save choices. `--demo` skips the backend completely.
 
-## Step 3: read the options
+## Step 4: prepare the downloads folder and backend
 
-```rust
-let mut opts = Options {
-    port: 5225,
-    files: home.join(".local/share/cechsmejd-tui/files"),
-    auto_images: false,
-    auto_limit: 20_000_000,
-    demo: false,
-    ...
-};
-let mut it = args.iter();
-while let Some(arg) = it.next() {
-    match arg.as_str() {
-        "--demo" => opts.demo = true,
-        "--port" => opts.port = it.next().context("--port needs a value")?.parse()?,
-        ...
-        s => bail!("unknown argument {s}"),
-    }
-}
-```
-
-Start with defaults, then go through the command-line words one by one and overwrite them. **Why not a library such as `clap`?** For six options a hand-written loop is about 20 lines that anyone can read, and it adds no dependency. If options grow, switching to `clap` is easy.
-
-`--files` must point to the same folder as the backend's `--files-folder`. The TUI uses it to check that a downloaded file really is inside the downloads folder before showing it.
-
-## Step 4: prepare the downloads folder
-
-```rust
-fs::create_dir_all(&opts.files)?;
-fs::set_permissions(&opts.files, fs::Permissions::from_mode(0o700))?;
-opts.files = opts.files.canonicalize()?;
-```
-
-- Create the folder if it doesn't exist.
-- Mode `0o700` means only your user can enter it; downloads are stored unencrypted, so other users must not read them.
-- `canonicalize` turns the path into its true absolute form (no `..`, no symlinks), needed later for the "is this file inside the folder?" check.
+The launcher creates private directories and resolves the download folder's absolute path. It checks the selected database and port before starting SimpleX (Part 8). `--no-start` connects to a separately managed backend instead. The returned `Session` stays alive until after the terminal is restored.
 
 ## Step 5: create the App
 
@@ -543,7 +500,7 @@ Step by step:
 ## The safety check: is the port exposed?
 
 ```rust
-pub fn ensure_loopback_only(port: u16) -> Result<()> { ... }
+pub fn listening_socket(port: u16) -> Result<Option<u64>> { ... }
 ```
 
 Linux lists every open network port in the text files `/proc/net/tcp` (IPv4) and `/proc/net/tcp6` (IPv6). A line looks like this:
@@ -1119,7 +1076,7 @@ A folder listing: folders first, then files with sizes, sorted alphabetically ig
 
 ---
 
-# Part 8: Files, image previews and `backend.sh`
+# Part 8: Files, image previews and `backend.rs`
 
 ## Sending a file
 
@@ -1153,12 +1110,7 @@ unsupported operation (Invalid cross-device link)
 
 You're left with an empty 0-byte file, while the decrypted photo stays behind in `/tmp`, readable by every user of the computer. This was reproduced on the development machine.
 
-**The fix: keep both folders on the same filesystem.** `simplex-chat` lets you choose both folders, and `backend.sh` starts it like this:
-
-```bash
-base="$HOME/.local/share/cechsmejd-tui"
-args=( -d "$db" --temp-folder "$base/tmp" --files-folder "$base/files" )
-```
+**The fix: keep both folders on the same filesystem.** `backend.rs` passes `--temp-folder` and `--files-folder` to `simplex-chat` with these defaults:
 
 ```text
 ~/.local/share/cechsmejd-tui/
@@ -1169,21 +1121,7 @@ args=( -d "$db" --temp-folder "$base/tmp" --files-folder "$base/files" )
 
 Both folders are side by side, so the rename is a label change and succeeds. This idea came from the original prototype.
 
-**Proving it instead of assuming.** The prototype checked whether both folders were on the same filesystem by comparing device numbers. That misses some setups, such as bind mounts, where device numbers match but rename still fails. So `backend.sh` now tests a real rename before starting:
-
-```bash
-probe="$tmp/.rename-probe.$$"
-: > "$probe"                                    # create an empty test file
-if mv --help 2>/dev/null | grep -q -- '--no-copy'; then
-    mv --no-copy "$probe" "$files/" && moved=1 || moved=0
-else
-    ln "$probe" "$files/" && moved=1 || moved=0  # hard links follow the same rule
-fi
-rm -f "$probe" "$files/$(basename "$probe")"
-[[ $moved -eq 1 ]] || die "cannot rename from $tmp to $files ..."
-```
-
-`mv --no-copy` is `mv` **forbidden from falling back to copying**, so it fails exactly where `simplex-chat` would fail. Older systems without `--no-copy` (for example Debian 12) use a hard link, which has the same rule. If the test fails, `backend.sh` refuses to start and explains why.
+**Proving it instead of assuming.** Device numbers can match across mount boundaries where a rename fails. `probe_rename` creates a temporary file in each directory and calls `std::fs::rename` to replace the second with the first. There is no copy fallback. Both temporary paths are cleaned up even on failure, and a failed probe prevents launch.
 
 **Safety nets.** If the error ever appears anyway (for example if someone starts `simplex-chat` by hand), the TUI recognises "cross-device" in the error and explains the cause. Our `tmp/` folder has permissions 0700, so leftover decrypted files can only be read by you.
 
@@ -1196,7 +1134,7 @@ Not on a schedule. Our `tmp/` is an ordinary folder in your home directory; rebo
 - **After a successful download**, SimpleX deletes its working folder itself. In testing the temp folder was always empty again.
 - **After a failed download**, leftovers stay. SimpleX's periodic cleanup task removes old database records, not temp files.
 
-A cleanup step in `backend.sh` (delete leftovers older than 7 days) is on the TODO list. It shouldn't simply delete everything, because SimpleX can resume interrupted downloads from those files.
+Cleanup is on the TODO list. It shouldn't simply delete everything, because SimpleX can resume interrupted downloads from those files.
 
 ## Image previews in a separate Kitty window
 
@@ -1229,26 +1167,15 @@ Kitty window: cechsmejd-tui --viewer DIR
 - only files inside the downloads folder are previewed (`complete_path`, Part 5);
 - other files are never opened: `/open ID` only shows the path and copies it to the clipboard.
 
-## `backend.sh`, step by step
+## `backend.rs`, step by step
 
-1. **Refuse root** (`id -u`), and require `simplex-chat` in PATH.
-2. **Choose the database:** the separate profile by default, or `~/.simplex/simplex_v1` with `run existing`.
-3. **Create the folders** with mode 700. `umask 077` at the top means every new file the backend creates is private too.
-4. **Rename test** (above).
-5. **Database in use?**
-   ```bash
-   holder=$(find /proc/[0-9]*/fd -maxdepth 1 \( -lname "${db}_chat.db" -o -lname "${db}_agent.db" \) -print -quit)
-   ```
-   Every running program's open files appear as links in `/proc/<pid>/fd/`. If any of them points to our database files, another SimpleX process is using them, and starting a second would risk corruption. In testing, this correctly detected the developer's own `simplex-chat` holding `~/.simplex`. (A first version checked each link with a separate `readlink` call and took over a minute on a busy desktop; `find` does it in one go.)
-6. **Port in use?** `ss` lists listening ports; if ours is taken, the script stops with a clear message.
-7. **Run:**
-   - `init` starts the official interactive CLI to create the profile and add servers;
-   - `run` starts `simplex-chat … -p PORT` and prints the matching TUI command;
-   - `check` only runs the checks.
+1. **Select the profile.** `setup` offers the existing CLI prefix `~/.simplex/simplex_v1`, the separate profile, another database prefix or a connection to an external backend. It remembers the choice, port and files folder in `launcher.json`, never credentials. The separate profile can also be created or configured with `init`.
+2. **Check the database pair.** Only SimpleX can create databases. For an existing profile the launcher requires both `_chat.db` and `_agent.db`. It compares file metadata with open descriptors in `/proc/<pid>/fd` to detect another client without reading database contents.
+3. **Check the port.** For automatic reuse, the database holder must own the listening socket identified by `api::listening_socket`. An unrelated listener blocks startup. Use `--no-start` to manage the backend yourself.
+4. **Prepare the folders.** Check permissions and test a rename as described above. `check` stops after the checks.
+5. **Start SimpleX.** `backend` replaces the launcher with the official CLI in the foreground. In normal chat mode the launcher keeps a `Child` handle, waits for its listener and stops that child on exit. When it only connects to an existing backend, there is no child to stop.
 
-   `exec` replaces the script with `simplex-chat` itself, so Ctrl+C goes straight to SimpleX.
-
-**A finding about server setup.** `backend.sh init` can optionally pass your servers with `-s` for the first session, so a new profile never touches public servers. But testing showed that in a session started with `-s`, SimpleX doesn't load its operators, so `/operators 1:off` fails with "operator not found". That's why disabling the presets was moved into the TUI (`/presets off`), which runs against the normal backend where it works.
+**Server setup.** `cechsmejd-tui init` can pass `SX_TUI_SMP` and `SX_TUI_XFTP` for the first CLI session. SimpleX doesn't load its operators in a session started with `-s`, so disable preset operators in the TUI (`/presets off`) after initialization.
 
 ---
 
@@ -1290,7 +1217,7 @@ That's how every screen behaviour was checked: the demo, live chats, tab complet
 ## What was not tested automatically
 
 - **What Kitty preview images look like:** the viewer ran inside Kitty and produced the image, but a human must confirm it looks right.
-- Group chatting inside the TUI (the group commands were tested directly against the API), and `backend.sh run existing` (deliberately, to protect the real profile).
+- Group chatting inside the TUI (the group commands were tested directly against the API), and using a personal CLI profile (deliberately, to protect it).
 
 ## The process, in short
 
@@ -1330,6 +1257,6 @@ That's how every screen behaviour was checked: the demo, live chats, tab complet
 | change how messages look | `messages()` in `ui.rs` |
 | add or change a key | `key()` in `app.rs` |
 | read a new field from SimpleX | `Chat::parse` / `Item::parse` / `Attachment::parse` in `model.rs` |
-| change backend startup or checks | `backend.sh` |
+| change backend startup or checks | `backend.rs` |
 
 Run `cargo test` and `cargo clippy --all-targets` after every change.

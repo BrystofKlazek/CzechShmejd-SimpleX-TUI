@@ -24,7 +24,7 @@ pub struct Backend {
 
 impl Backend {
     pub fn connect(port: u16) -> Result<Self> {
-        ensure_loopback_only(port)?;
+        listening_socket(port)?;
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
             .with_context(|| format!("backend not reachable on 127.0.0.1:{port}"))?;
@@ -73,58 +73,53 @@ impl Backend {
 }
 
 /// The WebSocket API has no authentication. Refuse to talk to it if anything is listening
-/// on this port on a non-loopback address (e.g. 0.0.0.0 or a LAN IP). Linux-only check
-/// via /proc/net/tcp{,6}; on other systems it is skipped.
-pub fn ensure_loopback_only(port: u16) -> Result<()> {
-    let mut exposed = Vec::new();
+/// on this port on a non-loopback address. Return the listener inode so the launcher
+/// can check that the process holding the selected database also owns this port.
+pub fn listening_socket(port: u16) -> Result<Option<u64>> {
+    let mut socket = None;
     for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
-        let Ok(table) = fs::read_to_string(file) else {
-            continue;
+        let table = match fs::read_to_string(file) {
+            Ok(table) => table,
+            Err(e) if v6 && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot check listeners in {file}")),
         };
-        exposed.extend(exposed_listeners(&table, port, v6));
+        if let Some(inode) = listener_in(&table, port, v6)? {
+            if socket.replace(inode).is_some() {
+                bail!("multiple listeners on port {port}; cannot identify the backend");
+            }
+        }
     }
-    if exposed.is_empty() {
-        Ok(())
-    } else {
-        bail!(
-            "SECURITY: port {port} is listening on a non-loopback address ({}). \
-             The SimpleX API is unauthenticated; refusing to connect. Stop that process.",
-            exposed.join(", ")
-        )
-    }
+    Ok(socket)
 }
 
-/// Parse a /proc/net/tcp table and return non-loopback LISTEN addresses on `port`.
-fn exposed_listeners(table: &str, port: u16, v6: bool) -> Vec<String> {
-    let mut out = Vec::new();
+fn listener_in(table: &str, port: u16, v6: bool) -> Result<Option<u64>> {
+    let mut socket = None;
     for line in table.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // cols[1] = local "ADDR:PORT" (hex), cols[3] = state (0A = LISTEN)
-        if cols.len() < 4 || cols[3] != "0A" {
-            continue;
-        }
-        let Some((addr, p)) = cols[1].split_once(':') else {
+        let mut cols = line.split_whitespace();
+        let Some((addr, p)) = cols.nth(1).and_then(|a| a.split_once(':')) else {
             continue;
         };
-        if u16::from_str_radix(p, 16).ok() != Some(port) {
+        if u16::from_str_radix(p, 16).ok() != Some(port) || cols.nth(1) != Some("0A") {
             continue;
         }
         let loopback = if v6 {
-            // ::1, or IPv4-mapped 127.x.x.x (::ffff:127.0.0.1). Words are host-endian (LE).
             addr == "00000000000000000000000001000000"
                 || (addr.starts_with("0000000000000000FFFF0000") && addr.ends_with("7F"))
         } else {
-            addr.ends_with("7F") // 127.x.x.x, stored little-endian
+            addr.ends_with("7F")
         };
         if !loopback {
-            out.push(if v6 {
-                format!("[{addr}]")
-            } else {
-                addr.to_owned()
-            });
+            bail!(
+                "SECURITY: port {port} is listening on a non-loopback address ({addr}). \
+                   The SimpleX API is unauthenticated; refusing to connect. Stop that process."
+            );
+        }
+        let inode = cols.nth(5).context("missing listener inode")?.parse()?;
+        if socket.replace(inode).is_some() {
+            bail!("multiple listeners on port {port}; cannot identify the backend");
         }
     }
-    out
+    Ok(socket)
 }
 
 // ----- Command builders (syntax from bots/api/COMMANDS.md) -----
@@ -209,18 +204,18 @@ mod tests {
     #[test]
     fn detects_exposed_listeners() {
         // header, 127.0.0.1:5225 LISTEN, 0.0.0.0:5225 LISTEN, 0.0.0.0:22 LISTEN
-        let v4 = "  sl  local_address rem_address   st\n\
-                  0: 0100007F:1469 00000000:0000 0A\n\
-                  1: 00000000:1469 00000000:0000 0A\n\
-                  2: 00000000:0016 00000000:0000 0A\n";
-        assert_eq!(exposed_listeners(v4, 5225, false), vec!["00000000"]);
-        let ok = "  sl  local_address rem_address   st\n\
-                  0: 0100007F:1469 00000000:0000 0A\n\
-                  1: 0100007F:1469 0100007F:9C40 01\n";
-        assert!(exposed_listeners(ok, 5225, false).is_empty());
-        let v6 = "  sl  local_address rem_address st\n\
-                  0: 00000000000000000000000001000000:1469 00000000000000000000000000000000:0000 0A\n\
-                  1: 00000000000000000000000000000000:1469 00000000000000000000000000000000:0000 0A\n";
-        assert_eq!(exposed_listeners(v6, 5225, true).len(), 1);
+        let ok = "header\n0: 0100007F:1469 remote 0A 0 0 0 1000 0 123\n\
+                  1: 00000000:1469 remote 01\n2: 00000000:0016 remote 0A\n";
+        assert_eq!(listener_in(ok, 5225, false).unwrap(), Some(123));
+        let v4 = format!("{ok}3: 00000000:1469 remote 0A 0 0 0 1000 0 456\n");
+        assert!(listener_in(&v4, 5225, false)
+            .unwrap_err()
+            .to_string()
+            .contains("non-loopback"));
+        let v6 = "header\n0: 00000000000000000000000001000000:1469 remote 0A 0 0 0 1000 0 123\n";
+        assert_eq!(listener_in(v6, 5225, true).unwrap(), Some(123));
+        let exposed =
+            "header\n0: 00000000000000000000000000000000:1469 remote 0A 0 0 0 1000 0 123\n";
+        assert!(listener_in(exposed, 5225, true).is_err());
     }
 }

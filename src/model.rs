@@ -104,8 +104,8 @@ pub fn error_hint(s: &str) -> Option<&'static str> {
     if s.contains("cross-device") || s.contains("Invalid cross-device link") {
         Some(
             "the backend's temp folder and files folder are on different filesystems/mounts \
-             (official backend renames instead of copying). Start it with ./backend.sh, which \
-             keeps both in one directory.",
+             (official backend renames instead of copying). Use cechsmejd-tui check to \
+             test the temp and files folders.",
         )
     } else if s.contains("AUTH") {
         Some("server rejected authorization: check the server password in the server URI")

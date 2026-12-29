@@ -191,7 +191,7 @@ impl App {
             Err(e) => {
                 let msg = format!("{e:#}");
                 if self.connect_error.as_deref() != Some(msg.as_str()) {
-                    self.note(&format!("{msg}. Start it with ./backend.sh run; retrying…"));
+                    self.note(&format!("{msg}. Check cechsmejd-tui backend; retrying…"));
                     self.connect_error = Some(msg);
                 }
             }
@@ -341,7 +341,7 @@ impl App {
                         self.check_servers_again();
                         self.refresh_list();
                     }
-                    None => self.note("No active profile. Run ./backend.sh init first."),
+                    None => self.note("No active profile. Run cechsmejd-tui setup first."),
                 }
             }
             "userServers" if request == Some(Request::Servers) => self.check_servers(resp),

@@ -2,6 +2,7 @@
 //!
 //! Module overview:
 //! - `api`     WebSocket transport + command strings (the only code talking to the backend)
+//! - `backend` profile selection, safety checks and the official CLI's lifetime
 //! - `model`   typed views of backend JSON, text sanitizing, paths
 //! - `app`     state and logic (events, commands, files)
 //! - `ui`      drawing with ratatui
@@ -11,6 +12,7 @@
 //! - `demo`    offline demo data
 mod api;
 mod app;
+mod backend;
 mod demo;
 mod inline;
 mod input;
@@ -20,24 +22,30 @@ mod ui;
 
 use anyhow::{bail, Context, Result};
 use app::{App, Options};
+use backend::{Action, Profile};
 use crossterm::{
     event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::{
-    env, fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{env, io, path::PathBuf, time::Duration};
 
 const USAGE: &str = "\
-Usage: cechsmejd-tui [OPTIONS]
+Usage: cechsmejd-tui [COMMAND] [OPTIONS]
 
-  --port PORT         local backend port (default 5225, must match backend.sh)
-  --files DIR         backend's --files-folder (default ~/.local/share/cechsmejd-tui/files)
+  (no command)        start or reuse the selected local backend and open the TUI
+  setup               choose and remember a profile or connect-only mode
+  init                create/configure and select the separate profile in simplex-chat
+  backend             run just the official backend in this terminal
+  check               run startup safety checks without starting the backend
+
+  --profile NAME      separate (default) or existing (~/.simplex/simplex_v1)
+  --database PREFIX   existing custom database prefix or *_chat.db path
+  --no-start          connect only; never start or stop a backend
+  --port PORT         local backend port (SX_TUI_PORT, default 5225)
+  --files DIR         backend's --files-folder (default $SX_TUI_HOME/files)
+  SX_TUI_HOME defaults to ~/.local/share/cechsmejd-tui. Back up existing profiles first.
   --auto-images       start with automatic image download + preview enabled (F7 toggles)
   --auto-limit MB     max size of automatically downloaded images (default 20)
   --inline-images     show images in a pane inside the TUI, if the terminal can draw them
@@ -58,7 +66,9 @@ fn restore_terminal() {
 struct Cli {
     /// Internal: set by the TUI when it starts the preview window. Not in `USAGE`.
     viewer: Option<PathBuf>,
-    port: u16,
+    action: Action,
+    profile: Option<Profile>,
+    port: Option<u16>,
     files: Option<PathBuf>,
     auto_images: bool,
     auto_limit_mb: u64,
@@ -73,7 +83,9 @@ impl Default for Cli {
     fn default() -> Self {
         Cli {
             viewer: None,
-            port: 5225,
+            action: Action::Chat,
+            profile: None,
+            port: None,
             files: None,
             auto_images: false,
             auto_limit_mb: 20,
@@ -96,7 +108,40 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli> {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--viewer" => cli.viewer = Some(value()?.into()),
-            "--port" => cli.port = value()?.parse().context("--port must be a number")?,
+            "setup" | "init" | "backend" | "check" => {
+                if cli.action != Action::Chat {
+                    bail!("specify only one command");
+                }
+                cli.action = match arg.as_str() {
+                    "setup" => Action::Setup,
+                    "init" => Action::Init,
+                    "backend" => Action::Backend,
+                    _ => Action::Check,
+                };
+            }
+            "--profile" | "--database" | "--no-start" => {
+                if cli.profile.is_some() {
+                    bail!("choose only one of --profile, --database and --no-start");
+                }
+                cli.profile = Some(match arg.as_str() {
+                    "--no-start" => Profile::Attach,
+                    "--database" => Profile::Custom(value()?.into()),
+                    _ => match value()?.as_str() {
+                        "separate" => Profile::Separate,
+                        "existing" => Profile::Existing,
+                        _ => bail!("--profile must be separate or existing"),
+                    },
+                });
+            }
+            "--port" => {
+                let port = value()?
+                    .parse()
+                    .context("--port must be between 1 and 65535")?;
+                if port == 0 {
+                    bail!("--port must be between 1 and 65535");
+                }
+                cli.port = Some(port);
+            }
             "--files" => cli.files = Some(value()?.into()),
             "--auto-images" => cli.auto_images = true,
             "--auto-limit" => {
@@ -108,6 +153,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli> {
             "--help" | "-h" => cli.help = true,
             _ => bail!("unknown argument {arg}\n\n{USAGE}"),
         }
+    }
+    if cli.action == Action::Init && !matches!(cli.profile, None | Some(Profile::Separate)) {
+        bail!("init is only for the separate profile; use setup to select an existing one");
+    }
+    if cli.action != Action::Chat && (cli.demo || cli.viewer.is_some()) {
+        bail!("--demo and --viewer cannot be used with a backend command");
     }
     Ok(cli)
 }
@@ -124,14 +175,14 @@ fn viewer_command(s: &str) -> Result<Vec<String>> {
 }
 
 fn main() -> Result<()> {
-    if fs::metadata("/proc/self")
-        .map(|m| m.uid() == 0)
-        .unwrap_or(false)
-    {
-        bail!("refusing to run as root");
+    // SAFETY: before any threads are started. The official backend inherits this mask.
+    unsafe {
+        if libc::geteuid() == 0 {
+            bail!("refusing to run as root");
+        }
+        libc::umask(0o077);
     }
-    // Word 0 is the program's own path, not an argument.
-    let cli = parse_args(env::args().skip(1))?;
+    let mut cli = parse_args(env::args().skip(1))?;
     if cli.help {
         println!("{USAGE}");
         return Ok(());
@@ -141,11 +192,12 @@ fn main() -> Result<()> {
     }
 
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
-    let mut opts = Options {
-        port: cli.port,
-        files: cli
-            .files
-            .unwrap_or_else(|| home.join(".local/share/cechsmejd-tui/files")),
+    let Some(mut session) = backend::launch(&mut cli, &home)? else {
+        return Ok(());
+    };
+    let opts = Options {
+        port: session.port,
+        files: std::mem::take(&mut session.files),
         cwd: env::current_dir().unwrap_or_else(|_| home.clone()),
         home,
         auto_images: cli.auto_images,
@@ -153,12 +205,6 @@ fn main() -> Result<()> {
         image_viewer: cli.image_viewer,
         demo: cli.demo,
     };
-    if !opts.demo {
-        fs::create_dir_all(&opts.files)
-            .with_context(|| format!("cannot create {}", opts.files.display()))?;
-        fs::set_permissions(&opts.files, fs::Permissions::from_mode(0o700))?;
-        opts.files = opts.files.canonicalize()?;
-    }
 
     let inline_images = cli.inline_images;
     let mut app = App::new(opts)?;
@@ -174,19 +220,19 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
     enable_raw_mode()?;
+    let result = run(&mut app, &mut session, inline_images);
+    restore_terminal();
+    result
+}
+
+fn run(app: &mut App, session: &mut backend::Session, inline_images: bool) -> Result<()> {
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     if inline_images {
         // Must happen here: after the screen switch, before the first key is read.
         app.enable_picture_pane();
     }
-    let result = run(&mut app);
-    restore_terminal();
-    result
-}
-
-fn run(app: &mut App) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    while !app.quit {
+    while !app.quit && session.running()? {
         app.tick();
         terminal.draw(|f| ui::draw(f, app))?;
         if event::poll(Duration::from_millis(50))? {
@@ -214,14 +260,14 @@ mod tests {
         let a = parse("--port 5301 --demo --auto-limit 5").unwrap();
         let b = parse("--auto-limit 5 --demo --port 5301").unwrap();
         assert_eq!(a, b);
-        assert_eq!((a.port, a.demo, a.auto_limit_mb), (5301, true, 5));
+        assert_eq!((a.port, a.demo, a.auto_limit_mb), (Some(5301), true, 5));
     }
 
     #[test]
     fn viewer_is_an_ordinary_option() {
         let c = parse("--port 5301 --viewer /tmp/x").unwrap();
         assert_eq!(c.viewer, Some(PathBuf::from("/tmp/x")));
-        assert_eq!(c.port, 5301);
+        assert_eq!(c.port, Some(5301));
     }
 
     #[test]
@@ -235,7 +281,7 @@ mod tests {
             c.image_viewer,
             Some(vec!["feh".to_owned(), "--scale-down".to_owned()])
         );
-        assert_eq!(c.port, 5301);
+        assert_eq!(c.port, Some(5301));
         assert!(parse_args(["--image-viewer", " "].map(String::from)).is_err());
         assert!(parse("--image-viewer").is_err());
     }
@@ -253,6 +299,12 @@ mod tests {
         assert!(parse("--viewer").is_err()); // missing value
         assert!(parse("--port").is_err());
         assert!(parse("--port abc").is_err());
+        assert!(parse("--port 0").is_err());
+        assert!(parse("init --profile existing").is_err());
+        assert!(parse("init --database /tmp/test").is_err());
+        assert!(parse("backend --demo").is_err());
+        assert!(parse("--no-start --profile existing").is_err());
+        assert!(parse("setup backend").is_err());
         assert!(parse("--prot 5301").is_err()); // typo
         assert!(parse("--viewer /tmp/x extra").is_err()); // stray word
     }
